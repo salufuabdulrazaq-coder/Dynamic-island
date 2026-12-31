@@ -10,6 +10,18 @@ import android.widget.*
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val crash = getSharedPreferences("crash", Context.MODE_PRIVATE)
+        crash.getString("log", null)?.let { log ->
+            crash.edit().clear().apply()
+            setContentView(ScrollView(this).apply {
+                addView(TextView(this@MainActivity).apply {
+                    text = log
+                    setTextIsSelectable(true)
+                    setPadding(32, 96, 32, 96)
+                })
+            })
+            return
+        }
         val prefs = getSharedPreferences("island", Context.MODE_PRIVATE)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
