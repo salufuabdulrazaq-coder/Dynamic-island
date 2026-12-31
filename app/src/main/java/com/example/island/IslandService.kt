@@ -15,6 +15,8 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.*
+import android.provider.Settings
+import android.text.TextUtils
 import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.view.animation.DecelerateInterpolator
@@ -29,10 +31,21 @@ class IslandService : AccessibilityService(),
     private lateinit var camera: CameraManager
     private lateinit var sessions: MediaSessionManager
     private lateinit var shape: ShapeView
-    private lateinit var content: LinearLayout
+    private lateinit var content: FrameLayout
+    private lateinit var musicPanel: LinearLayout
+    private lateinit var idlePanel: LinearLayout
+    private lateinit var compact: FrameLayout
+    private lateinit var miniArt: ImageView
+    private lateinit var miniWave: WaveView
+    private lateinit var bigArt: ImageView
+    private lateinit var bigWave: WaveView
     private lateinit var title: TextView
-    private lateinit var subtitle: TextView
-    private lateinit var playButton: TextView
+    private lateinit var artist: TextView
+    private lateinit var elapsed: TextView
+    private lateinit var remaining: TextView
+    private lateinit var progress: ProgressView
+    private lateinit var playIcon: IconView
+    private lateinit var idleText: TextView
     private lateinit var torchButton: TextView
     private lateinit var ring: RingView
     private lateinit var params: WindowManager.LayoutParams
@@ -48,7 +61,15 @@ class IslandService : AccessibilityService(),
     private var percent = 0
     private var torchOn = false
     private var ready = false
+    private var accent = Color.WHITE
     private val drop get() = prefs.getBoolean("drop", false)
+
+    private val tick = object : Runnable {
+        override fun run() {
+            updateProgress()
+            if (expanded) handler.postDelayed(this, 500)
+        }
+    }
 
     private val battery = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -115,69 +136,128 @@ class IslandService : AccessibilityService(),
         camera.registerTorchCallback(torch, handler)
     }
 
+    private fun label(size: Float, color: Int) = TextView(this).apply {
+        textSize = size
+        setTextColor(color)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun artView(radius: Int) = ImageView(this).apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        setBackgroundColor(Color.DKGRAY)
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(radius).toFloat())
+            }
+        }
+        clipToOutline = true
+    }
+
+    private fun icon(kind: String, action: () -> Unit) = IconView(kind).apply {
+        setOnClickListener {
+            action()
+            expand(6000)
+        }
+    }
+
     private fun build() {
-        title = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        subtitle = TextView(this).apply {
-            setTextColor(Color.LTGRAY)
-            textSize = 12f
-            maxLines = 1
-        }
-        ring = RingView()
+        bigArt = artView(12)
+        bigWave = WaveView()
+        title = label(16f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
+        artist = label(15f, Color.GRAY)
         val words = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(8), 0)
             addView(title)
-            addView(subtitle)
+            addView(artist)
         }
         val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
+            addView(bigArt, LinearLayout.LayoutParams(dp(56), dp(56)))
             addView(words, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(ring, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(bigWave, LinearLayout.LayoutParams(dp(24), dp(28)))
         }
-        val row = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        fun button(icon: String, action: () -> Unit): TextView {
-            val view = TextView(this).apply {
-                text = icon
-                textSize = 18f
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.rgb(44, 44, 46))
-                }
-                setOnClickListener {
-                    action()
-                    expand(6000)
-                }
-            }
-            row.addView(view, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                setMargins(dp(8), 0, dp(8), 0)
-            })
-            return view
+
+        elapsed = label(12f, Color.GRAY)
+        remaining = label(12f, Color.GRAY).apply { gravity = Gravity.END }
+        progress = ProgressView()
+        val times = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(elapsed, LinearLayout.LayoutParams(dp(42), -2))
+            addView(progress, LinearLayout.LayoutParams(0, dp(16), 1f))
+            addView(remaining, LinearLayout.LayoutParams(dp(42), -2))
         }
-        button("⏮") { controller?.transportControls?.skipToPrevious() }
-        playButton = button("▶") {
+
+        val prev = icon("prev") { controller?.transportControls?.skipToPrevious() }
+        playIcon = icon("play") {
             if (playing) controller?.transportControls?.pause()
             else controller?.transportControls?.play()
         }
-        button("⏭") { controller?.transportControls?.skipToNext() }
-        torchButton = button("🔦") {
-            flashId?.let { runCatching { camera.setTorchMode(it, !torchOn) } }
+        val next = icon("next") { controller?.transportControls?.skipToNext() }
+        val output = IconView("output").apply {
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                collapse()
+            }
         }
-        content = LinearLayout(this).apply {
+        val controls = LinearLayout(this).apply {
+            addView(View(context), LinearLayout.LayoutParams(0, dp(44), 1f))
+            for (button in listOf(prev, playIcon, next, output)) {
+                addView(button, LinearLayout.LayoutParams(0, dp(44), 1f))
+            }
+        }
+
+        musicPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(40), dp(22), 0)
-            visibility = View.GONE
+            setPadding(dp(20), dp(28), dp(20), 0)
             addView(header)
-            addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+            addView(times, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+            addView(controls, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
+
+        ring = RingView()
+        idleText = label(16f, Color.WHITE)
+        torchButton = label(15f, Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(Color.rgb(44, 44, 46))
+            }
+            setOnClickListener {
+                flashId?.let { runCatching { camera.setTorchMode(it, !torchOn) } }
+                expand(6000)
+            }
+        }
+        idlePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(36), 0, 0)
+            addView(ring, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(idleText, LinearLayout.LayoutParams(-2, -2))
+            addView(torchButton, LinearLayout.LayoutParams(dp(160), dp(44)).apply {
+                topMargin = dp(8)
+            })
+        }
+
+        content = FrameLayout(this).apply {
+            visibility = View.GONE
+            addView(musicPanel, FrameLayout.LayoutParams(-1, -1))
+            addView(idlePanel, FrameLayout.LayoutParams(-1, -1))
+        }
+
+        miniArt = artView(7)
+        miniWave = WaveView()
+        compact = FrameLayout(this).apply {
+            visibility = View.GONE
+            addView(miniArt)
+            addView(miniWave)
+        }
+
         shape = ShapeView()
-        shape.addView(content, FrameLayout.LayoutParams(
-            dp(300), dp(170), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        shape.addView(compact)
+        shape.addView(content)
         shape.setOnClickListener { if (expanded) collapse() else expand(6000) }
     }
 
@@ -191,10 +271,11 @@ class IslandService : AccessibilityService(),
     }
 
     private fun collapsedSize(): Pair<Int, Int> {
-        if (!drop) return Pair(
-            dp(prefs.getInt("width", 120).coerceAtLeast(60)),
-            dp(prefs.getInt("height", 32).coerceAtLeast(20))
-        )
+        if (!drop) {
+            var w = dp(prefs.getInt("width", 120).coerceAtLeast(60))
+            if (playing) w = w.coerceAtLeast(dp(200))
+            return Pair(w, dp(prefs.getInt("height", 32).coerceAtLeast(20)))
+        }
         val cam = cameraRect()
         val w = (cam?.width() ?: dp(32)) + dp(prefs.getInt("dropW", 20) - 12)
         val h = (cam?.bottom ?: dp(30)) + dp(prefs.getInt("dropH", 20) - 14)
@@ -220,6 +301,20 @@ class IslandService : AccessibilityService(),
     private fun settle() {
         val (w, h) = collapsedSize()
         content.visibility = View.GONE
+        if (!drop && playing) {
+            val size = (h - dp(8)).coerceAtLeast(dp(14))
+            compact.layoutParams =
+                FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            miniArt.layoutParams =
+                FrameLayout.LayoutParams(size, size, Gravity.START or Gravity.CENTER_VERTICAL)
+                    .apply { leftMargin = dp(8) }
+            miniWave.layoutParams =
+                FrameLayout.LayoutParams(dp(24), size, Gravity.END or Gravity.CENTER_VERTICAL)
+                    .apply { rightMargin = dp(10) }
+            compact.visibility = View.VISIBLE
+        } else {
+            compact.visibility = View.GONE
+        }
         shape.shapeW = w.toFloat()
         shape.shapeH = h.toFloat()
         place(if (drop) w * 2 else w, h)
@@ -231,23 +326,35 @@ class IslandService : AccessibilityService(),
         handler.removeCallbacks(collapseTask)
         handler.postDelayed(collapseTask, time)
         if (!listening) connectMusic()
-        if (expanded) return refresh()
+        if (expanded) {
+            refresh()
+            return
+        }
         expanded = true
         animator?.cancel()
-        place(dp(330), dp(190))
+        compact.visibility = View.GONE
+
+        val screen = resources.displayMetrics.widthPixels
+        val cardW = screen - dp(24)
+        val cardH = dp(178)
+        content.layoutParams =
+            FrameLayout.LayoutParams(cardW, cardH, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        place(screen, cardH + dp(20))
+
         content.animate().cancel()
         content.visibility = View.VISIBLE
         content.alpha = 0f
         content.translationY = -dp(16).toFloat()
         content.animate().alpha(1f).translationY(0f)
             .setStartDelay(100).setDuration(220).start()
-        morph(dp(300), dp(170), true)
+        morph(cardW, cardH, true)
         refresh()
     }
 
     private fun collapse() {
         if (!expanded) return
         expanded = false
+        handler.removeCallbacks(tick)
         content.animate().cancel()
         content.animate().alpha(0f).setStartDelay(0).setDuration(100)
             .withEndAction { content.visibility = View.GONE }.start()
@@ -262,7 +369,7 @@ class IslandService : AccessibilityService(),
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = if (opening) 420L else 260L
             interpolator =
-                if (opening) OvershootInterpolator(1.2f) else DecelerateInterpolator()
+                if (opening) OvershootInterpolator(0.9f) else DecelerateInterpolator()
             addUpdateListener {
                 val f = it.animatedValue as Float
                 shape.shapeW = startW + (w - startW) * f
@@ -303,15 +410,153 @@ class IslandService : AccessibilityService(),
         playing = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
         val data = controller?.metadata
         val song = data?.getString(MediaMetadata.METADATA_KEY_TITLE)
-        title.text = song ?: if (charging) "Charging" else "Battery"
-        subtitle.text =
-            if (song != null) data.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
-            else "$percent%"
-        playButton.text = if (playing) "⏸" else "▶"
-        (torchButton.background as GradientDrawable).setColor(
-            if (torchOn) Color.rgb(255, 159, 10) else Color.rgb(44, 44, 46))
+        val cover = data?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: data?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: data?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+
+        title.text = song ?: ""
+        artist.text = data?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+        bigArt.setImageBitmap(cover)
+        miniArt.setImageBitmap(cover)
+        accent = colorOf(cover)
+        playIcon.kind = if (playing) "pause" else "play"
+        playIcon.invalidate()
+        bigWave.invalidate()
+        miniWave.invalidate()
+
+        musicPanel.visibility = if (song != null) View.VISIBLE else View.GONE
+        idlePanel.visibility = if (song != null) View.GONE else View.VISIBLE
+        idleText.text = if (charging) "Charging $percent%" else "Battery $percent%"
+        torchButton.text = if (torchOn) "Torch OFF" else "Torch ON"
+        torchButton.visibility = if (flashId != null) View.VISIBLE else View.GONE
         ring.invalidate()
+
+        handler.removeCallbacks(tick)
+        if (expanded) handler.post(tick)
+        else if (animator?.isRunning != true) settle()
         shape.invalidate()
+    }
+
+    private fun colorOf(cover: Bitmap?): Int {
+        if (cover == null) return Color.WHITE
+        return runCatching {
+            val pixel = Bitmap.createScaledBitmap(cover, 1, 1, true).getPixel(0, 0)
+            val hsv = FloatArray(3)
+            Color.colorToHSV(pixel, hsv)
+            hsv[2] = 1f
+            Color.HSVToColor(hsv)
+        }.getOrDefault(Color.WHITE)
+    }
+
+    private fun updateProgress() {
+        val state = controller?.playbackState
+        val length = controller?.metadata
+            ?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        var position = state?.position ?: 0L
+        if (state != null && playing) {
+            val passed = SystemClock.elapsedRealtime() - state.lastPositionUpdateTime
+            position += (passed * state.playbackSpeed).toLong()
+        }
+        position = position.coerceIn(0L, if (length > 0) length else Long.MAX_VALUE)
+        elapsed.text = clock(position)
+        remaining.text = if (length > 0) "-" + clock(length - position) else "--:--"
+        progress.fraction = if (length > 0) position.toFloat() / length else 0f
+        progress.invalidate()
+    }
+
+    private fun clock(ms: Long): String {
+        val seconds = ms / 1000
+        return "%d:%02d".format(seconds / 60, seconds % 60)
+    }
+
+    private inner class WaveView : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            paint.color = accent
+            val bar = dp(2).toFloat()
+            for (i in 0..5) {
+                var tall = dp(3).toFloat()
+                if (playing) {
+                    val wave = Math.sin(SystemClock.uptimeMillis() / 140.0 + i * 1.7)
+                    tall += Math.abs(wave).toFloat() * height * 0.6f
+                }
+                val x = i * bar * 2
+                canvas.drawRoundRect(x, (height - tall) / 2, x + bar, (height + tall) / 2,
+                    bar, bar, paint)
+            }
+            if (playing) postInvalidateDelayed(90)
+        }
+    }
+
+    private inner class ProgressView : View(this@IslandService) {
+        var fraction = 0f
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val top = height / 2f - dp(3)
+            val bottom = height / 2f + dp(3)
+            val r = dp(3).toFloat()
+            paint.color = Color.DKGRAY
+            canvas.drawRoundRect(0f, top, width.toFloat(), bottom, r, r, paint)
+            paint.color = Color.LTGRAY
+            canvas.drawRoundRect(0f, top, width * fraction, bottom, r, r, paint)
+        }
+    }
+
+    private inner class IconView(var kind: String) : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        private fun triangle(canvas: Canvas, from: Float, tip: Float, half: Float) {
+            val middle = height / 2f
+            val path = Path()
+            path.moveTo(from, middle - half)
+            path.lineTo(tip, middle)
+            path.lineTo(from, middle + half)
+            path.close()
+            canvas.drawPath(path, paint)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val x = width / 2f
+            val y = height / 2f
+            val s = dp(10).toFloat()
+            paint.color = Color.WHITE
+            paint.style = Paint.Style.FILL
+            when (kind) {
+                "play" -> triangle(canvas, x - s * 0.8f, x + s, s)
+                "pause" -> {
+                    canvas.drawRoundRect(x - s * 0.8f, y - s, x - s * 0.25f, y + s,
+                        4f, 4f, paint)
+                    canvas.drawRoundRect(x + s * 0.25f, y - s, x + s * 0.8f, y + s,
+                        4f, 4f, paint)
+                }
+                "next" -> {
+                    triangle(canvas, x - s * 1.3f, x, s * 0.7f)
+                    triangle(canvas, x, x + s * 1.3f, s * 0.7f)
+                }
+                "prev" -> {
+                    triangle(canvas, x, x - s * 1.3f, s * 0.7f)
+                    triangle(canvas, x + s * 1.3f, x, s * 0.7f)
+                }
+                else -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = dp(1).toFloat() * 1.5f
+                    for (part in listOf(0.4f, 0.75f, 1.1f)) {
+                        val r = s * part
+                        canvas.drawArc(RectF(x - r, y - r, x + r, y + r),
+                            135f, 270f, false, paint)
+                    }
+                    paint.style = Paint.Style.FILL
+                    val path = Path()
+                    path.moveTo(x, y + s * 0.2f)
+                    path.lineTo(x + s * 0.6f, y + s)
+                    path.lineTo(x - s * 0.6f, y + s)
+                    path.close()
+                    canvas.drawPath(path, paint)
+                }
+            }
+        }
     }
 
     private inner class RingView : View(this@IslandService) {
@@ -326,10 +571,6 @@ class IslandService : AccessibilityService(),
             canvas.drawOval(box, paint)
             paint.color = if (charging) Color.GREEN else Color.WHITE
             canvas.drawArc(box, -90f, percent * 3.6f, false, paint)
-            paint.style = Paint.Style.FILL
-            paint.textSize = dp(11).toFloat()
-            paint.textAlign = Paint.Align.CENTER
-            canvas.drawText("$percent", width / 2f, height / 2f + dp(4), paint)
         }
     }
 
@@ -360,24 +601,12 @@ class IslandService : AccessibilityService(),
                 canvas.drawPath(path, paint)
                 return
             }
-            val r = minOf(h / 2, dp(36).toFloat())
+            val r = minOf(h / 2, dp(44).toFloat())
             canvas.drawRoundRect(left, if (drop) -r else 0f, right, h, r, r, paint)
-            if (expanded || drop) return
-            if (charging) {
+            if (!expanded && !drop && !playing && charging) {
                 paint.color = Color.GREEN
                 paint.textSize = dp(11).toFloat()
                 canvas.drawText("⚡$percent%", left + dp(10), h / 2 + dp(4), paint)
-            }
-            if (playing) {
-                paint.color = Color.GREEN
-                for (i in 0..2) {
-                    val wave = Math.sin(SystemClock.uptimeMillis() / 150.0 + i * 2)
-                    val bar = dp(4) + Math.abs(wave).toFloat() * dp(10)
-                    val x = right - dp(26) + i * dp(6)
-                    canvas.drawRoundRect(x, (h - bar) / 2, x + dp(3), (h + bar) / 2,
-                        4f, 4f, paint)
-                }
-                postInvalidateDelayed(80)
             }
         }
     }
