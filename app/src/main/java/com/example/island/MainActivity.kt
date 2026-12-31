@@ -10,21 +10,44 @@ import android.widget.*
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("island", Context.MODE_PRIVATE)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 96, 48, 48)
+            setPadding(48, 96, 48, 96)
         }
-        box.addView(Button(this).apply {
-            text = "Turn on Dynamic Island"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        fun open(name: String, action: String) {
+            box.addView(Button(this).apply {
+                text = name
+                setOnClickListener { startActivity(Intent(action)) }
+            })
+        }
+        open("1. Turn on island", Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        open("2. Allow music access", Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+        box.addView(Switch(this).apply {
+            text = "Teardrop mode"
+            isChecked = prefs.getBoolean("drop", false)
+            setOnCheckedChangeListener { _, on ->
+                prefs.edit().putBoolean("drop", on).apply()
             }
         })
+        heading(box, "DYNAMIC ISLAND")
         slider(box, "Width", "width", 220, 120)
         slider(box, "Height", "height", 60, 32)
         slider(box, "Up / Down", "y", 80, 6)
         slider(box, "Left / Right", "x", 300, 150)
-        setContentView(box)
+        heading(box, "TEARDROP (fine adjustment)")
+        slider(box, "Drop width", "dropW", 60, 20)
+        slider(box, "Drop depth", "dropH", 60, 20)
+        slider(box, "Left / Right", "dropX", 100, 50)
+        setContentView(ScrollView(this).apply { addView(box) })
+    }
+
+    private fun heading(box: LinearLayout, name: String) {
+        box.addView(TextView(this).apply {
+            text = name
+            textSize = 18f
+            setPadding(0, 48, 0, 16)
+        })
     }
 
     private fun slider(box: LinearLayout, name: String, key: String, limit: Int, start: Int) {
