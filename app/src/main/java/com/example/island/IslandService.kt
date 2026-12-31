@@ -34,7 +34,16 @@ class IslandService : AccessibilityService(),
     private lateinit var content: FrameLayout
     private lateinit var musicPanel: LinearLayout
     private lateinit var idlePanel: LinearLayout
+    private lateinit var batteryPanel: LinearLayout
     private lateinit var compact: FrameLayout
+    private lateinit var strip: LinearLayout
+    private lateinit var stripText: TextView
+    private lateinit var stripPct: TextView
+    private lateinit var stripIcon: BatteryView
+    private lateinit var cardTitle: TextView
+    private lateinit var cardInfo: TextView
+    private lateinit var cardPct: TextView
+    private lateinit var cardIcon: BatteryView
     private lateinit var miniArt: ImageView
     private lateinit var miniWave: WaveView
     private lateinit var bigArt: ImageView
@@ -51,6 +60,7 @@ class IslandService : AccessibilityService(),
     private lateinit var params: WindowManager.LayoutParams
     private val handler = Handler(Looper.getMainLooper())
     private val collapseTask = Runnable { collapse() }
+    private val bannerEnd = Runnable { endBanner() }
     private var animator: ValueAnimator? = null
     private var controller: MediaController? = null
     private var flashId: String? = null
@@ -58,11 +68,18 @@ class IslandService : AccessibilityService(),
     private var playing = false
     private var expanded = false
     private var charging = false
-    private var percent = 0
+    private var full = false
+    private var banner = false
+    private var batteryCard = false
+    private var percent = 100
     private var torchOn = false
     private var ready = false
     private var accent = Color.WHITE
     private val drop get() = prefs.getBoolean("drop", false)
+    private val low get() = !charging && percent <= 15
+    private val dropShape get() = drop && (expanded || !banner)
+    private val red = Color.rgb(255, 69, 58)
+    private val green = Color.rgb(48, 209, 88)
 
     private val tick = object : Runnable {
         override fun run() {
@@ -75,11 +92,25 @@ class IslandService : AccessibilityService(),
         override fun onReceive(context: Context, intent: Intent) {
             val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
             val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            val justPlugged = plugged && !charging
+            val wasPlugged = charging
+            val wasLow = low
+            val wasFull = full
             charging = plugged
             percent = level * 100 / scale
-            if (justPlugged) expand(3000) else refresh()
+            full = plugged &&
+                (status == BatteryManager.BATTERY_STATUS_FULL || percent >= 100)
+
+            if ((charging && !wasPlugged) || (low && !wasLow) || (full && !wasFull)) {
+                showBanner()
+            } else {
+                if (wasPlugged && !plugged && banner) {
+                    handler.removeCallbacks(bannerEnd)
+                    banner = false
+                }
+                refresh()
+            }
         }
     }
 
@@ -123,6 +154,7 @@ class IslandService : AccessibilityService(),
             PixelFormat.TRANSLUCENT
         )
         params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        params.windowAnimations = 0
         if (Build.VERSION.SDK_INT >= 28) {
             params.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -241,10 +273,28 @@ class IslandService : AccessibilityService(),
             })
         }
 
+        cardTitle = label(20f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
+        cardInfo = label(13f, Color.GRAY).apply { maxLines = 2 }
+        cardPct = label(28f, green).apply { typeface = Typeface.DEFAULT_BOLD }
+        cardIcon = BatteryView()
+        val cardWords = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(cardTitle)
+            addView(cardInfo)
+        }
+        batteryPanel = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(24), dp(24), 0)
+            addView(cardWords, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(cardPct, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            addView(cardIcon, LinearLayout.LayoutParams(dp(52), dp(26)))
+        }
+
         content = FrameLayout(this).apply {
             visibility = View.GONE
             addView(musicPanel, FrameLayout.LayoutParams(-1, -1))
             addView(idlePanel, FrameLayout.LayoutParams(-1, -1))
+            addView(batteryPanel, FrameLayout.LayoutParams(-1, -1))
         }
 
         miniArt = artView(7)
@@ -255,10 +305,70 @@ class IslandService : AccessibilityService(),
             addView(miniWave)
         }
 
+        stripText = label(14f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
+        stripPct = label(14f, green).apply { typeface = Typeface.DEFAULT_BOLD }
+        stripIcon = BatteryView()
+        strip = LinearLayout(this).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(12), 0)
+            addView(stripText, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(stripPct, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+            addView(stripIcon, LinearLayout.LayoutParams(dp(28), dp(14)))
+        }
+
         shape = ShapeView()
         shape.addView(compact)
+        shape.addView(strip)
         shape.addView(content)
         shape.setOnClickListener { if (expanded) collapse() else expand(6000) }
+    }
+
+    private fun showBanner() {
+        if (!ready) return
+        banner = true
+        handler.removeCallbacks(bannerEnd)
+        handler.postDelayed(bannerEnd, 5000)
+        if (expanded) {
+            refresh()
+            return
+        }
+        animator?.cancel()
+        val oldW = shape.shapeW
+        val oldH = shape.shapeH
+        refresh()
+        val (w, h) = collapsedSize()
+        shape.shapeW = oldW
+        shape.shapeH = oldH
+        strip.alpha = 0f
+        strip.animate().alpha(1f).setStartDelay(150).setDuration(200).start()
+        morph(w, h, true)
+    }
+
+    private fun endBanner() {
+        banner = false
+        if (!ready || expanded) return
+        strip.visibility = View.GONE
+        val (w, h) = collapsedSize()
+        morph(w, h, false)
+    }
+
+    private fun batteryTitle() = when {
+        full -> "Fully Charged"
+        charging -> "Charging"
+        low -> "Low Battery"
+        else -> "Battery"
+    }
+
+    private fun chargeInfo(): String {
+        if (full) return "You can unplug now"
+        if (low) return "Connect your charger"
+        if (Build.VERSION.SDK_INT >= 28) {
+            val manager = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val ms = manager.computeChargeTimeRemaining()
+            if (ms > 0) return "${ms / 60000} min until full"
+        }
+        return "Power connected"
     }
 
     private fun cameraRect(): Rect? {
@@ -271,10 +381,16 @@ class IslandService : AccessibilityService(),
     }
 
     private fun collapsedSize(): Pair<Int, Int> {
+        val userH = dp(prefs.getInt("height", 32).coerceAtLeast(20))
+        if (banner) {
+            val screen = resources.displayMetrics.widthPixels
+            return Pair(minOf(screen - dp(24), dp(340)), maxOf(userH, dp(38)))
+        }
         if (!drop) {
             var w = dp(prefs.getInt("width", 120).coerceAtLeast(60))
             if (playing) w = w.coerceAtLeast(dp(200))
-            return Pair(w, dp(prefs.getInt("height", 32).coerceAtLeast(20)))
+            else if (charging || low) w = w.coerceAtLeast(dp(160))
+            return Pair(w, userH)
         }
         val cam = cameraRect()
         val w = (cam?.width() ?: dp(32)) + dp(prefs.getInt("dropW", 20) - 12)
@@ -283,25 +399,32 @@ class IslandService : AccessibilityService(),
     }
 
     private fun place(w: Int, h: Int) {
-        params.width = w
-        params.height = h
-        params.x = when {
+        val x = when {
             expanded -> 0
-            drop -> {
+            dropShape -> {
                 val middle = resources.displayMetrics.widthPixels / 2
                 (cameraRect()?.centerX()?.minus(middle) ?: 0) +
                     dp(prefs.getInt("dropX", 50) - 50)
             }
+            banner -> 0
             else -> dp(prefs.getInt("x", 150) - 150)
         }
-        params.y = if (drop) 0 else dp(prefs.getInt("y", 6))
-        wm.updateViewLayout(shape, params)
+        val y = if (dropShape) 0 else dp(prefs.getInt("y", 6))
+        if (params.width == w && params.height == h && params.x == x && params.y == y) return
+        params.width = w
+        params.height = h
+        params.x = x
+        params.y = y
+        // A fresh window avoids Android's sideways resize animation
+        wm.removeViewImmediate(shape)
+        wm.addView(shape, params)
     }
 
     private fun settle() {
         val (w, h) = collapsedSize()
         content.visibility = View.GONE
-        if (!drop && playing) {
+
+        if (!banner && !drop && playing) {
             val size = (h - dp(8)).coerceAtLeast(dp(14))
             compact.layoutParams =
                 FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
@@ -315,9 +438,20 @@ class IslandService : AccessibilityService(),
         } else {
             compact.visibility = View.GONE
         }
+
+        if (banner || (!drop && !playing && (charging || low))) {
+            strip.layoutParams =
+                FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            stripText.text = if (banner) batteryTitle() else if (charging) "⚡" else ""
+            strip.visibility = View.VISIBLE
+        } else {
+            strip.visibility = View.GONE
+        }
+
         shape.shapeW = w.toFloat()
         shape.shapeH = h.toFloat()
-        place(if (drop) w * 2 else w, h)
+        val windowW = if (banner) w + dp(16) else if (drop) w * 2 else w
+        place(windowW, h)
         shape.invalidate()
     }
 
@@ -330,13 +464,17 @@ class IslandService : AccessibilityService(),
             refresh()
             return
         }
+        val hasSong =
+            controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) != null
+        batteryCard = (charging || low) && (banner || !hasSong)
         expanded = true
         animator?.cancel()
         compact.visibility = View.GONE
+        strip.visibility = View.GONE
 
         val screen = resources.displayMetrics.widthPixels
         val cardW = screen - dp(24)
-        val cardH = dp(178)
+        val cardH = if (batteryCard) dp(112) else dp(178)
         content.layoutParams =
             FrameLayout.LayoutParams(cardW, cardH, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         place(screen, cardH + dp(20))
@@ -344,7 +482,8 @@ class IslandService : AccessibilityService(),
         content.animate().cancel()
         content.visibility = View.VISIBLE
         content.alpha = 0f
-        content.translationY = -dp(16).toFloat()
+        content.translationX = 0f
+        content.translationY = -dp(12).toFloat()
         content.animate().alpha(1f).translationY(0f)
             .setStartDelay(100).setDuration(220).start()
         morph(cardW, cardH, true)
@@ -424,9 +563,23 @@ class IslandService : AccessibilityService(),
         bigWave.invalidate()
         miniWave.invalidate()
 
-        musicPanel.visibility = if (song != null) View.VISIBLE else View.GONE
-        idlePanel.visibility = if (song != null) View.GONE else View.VISIBLE
-        idleText.text = if (charging) "Charging $percent%" else "Battery $percent%"
+        val color = if (low) red else green
+        stripPct.text = "$percent%"
+        stripPct.setTextColor(color)
+        cardPct.text = "$percent%"
+        cardPct.setTextColor(color)
+        cardTitle.text = batteryTitle()
+        cardInfo.text = chargeInfo()
+        stripIcon.invalidate()
+        cardIcon.invalidate()
+
+        val showBattery = batteryCard && (charging || low)
+        batteryPanel.visibility = if (showBattery) View.VISIBLE else View.GONE
+        musicPanel.visibility =
+            if (!showBattery && song != null) View.VISIBLE else View.GONE
+        idlePanel.visibility =
+            if (!showBattery && song == null) View.VISIBLE else View.GONE
+        idleText.text = "Battery $percent%"
         torchButton.text = if (torchOn) "Torch OFF" else "Torch ON"
         torchButton.visibility = if (flashId != null) View.VISIBLE else View.GONE
         ring.invalidate()
@@ -467,6 +620,30 @@ class IslandService : AccessibilityService(),
     private fun clock(ms: Long): String {
         val seconds = ms / 1000
         return "%d:%02d".format(seconds / 60, seconds % 60)
+    }
+
+    private inner class BatteryView : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val body = width - dp(3).toFloat()
+            val tall = height.toFloat()
+            val r = tall * 0.3f
+            paint.color = if (low) red else green
+            paint.alpha = 90
+            canvas.drawRoundRect(0f, 0f, body, tall, r, r, paint)
+            canvas.drawRoundRect(body + dp(1), tall * 0.33f, width.toFloat(), tall * 0.67f,
+                2f, 2f, paint)
+            paint.alpha = 255
+            val fill = (body * percent / 100f).coerceAtLeast(dp(3).toFloat())
+            canvas.drawRoundRect(0f, 0f, fill, tall, r, r, paint)
+            if (charging && !full) {
+                val start = fill * (SystemClock.uptimeMillis() % 1200) / 1200f
+                paint.color = Color.argb(120, 255, 255, 255)
+                canvas.drawRect(start, 0f, minOf(start + dp(5), fill), tall, paint)
+                postInvalidateDelayed(40)
+            }
+        }
     }
 
     private inner class WaveView : View(this@IslandService) {
@@ -569,7 +746,7 @@ class IslandService : AccessibilityService(),
             paint.strokeWidth = dp(4).toFloat()
             paint.color = Color.DKGRAY
             canvas.drawOval(box, paint)
-            paint.color = if (charging) Color.GREEN else Color.WHITE
+            paint.color = Color.WHITE
             canvas.drawArc(box, -90f, percent * 3.6f, false, paint)
         }
     }
@@ -590,7 +767,7 @@ class IslandService : AccessibilityService(),
             val left = cx - w / 2
             val right = cx + w / 2
             paint.color = Color.BLACK
-            if (drop && !expanded && animator?.isRunning != true) {
+            if (dropShape && !expanded && animator?.isRunning != true) {
                 val path = Path()
                 path.moveTo(cx - w, 0f)
                 path.cubicTo(left, 0f, left, h * .15f, left, h * .45f)
@@ -602,12 +779,7 @@ class IslandService : AccessibilityService(),
                 return
             }
             val r = minOf(h / 2, dp(44).toFloat())
-            canvas.drawRoundRect(left, if (drop) -r else 0f, right, h, r, r, paint)
-            if (!expanded && !drop && !playing && charging) {
-                paint.color = Color.GREEN
-                paint.textSize = dp(11).toFloat()
-                canvas.drawText("⚡$percent%", left + dp(10), h / 2 + dp(4), paint)
-            }
+            canvas.drawRoundRect(left, if (dropShape) -r else 0f, right, h, r, r, paint)
         }
     }
 
