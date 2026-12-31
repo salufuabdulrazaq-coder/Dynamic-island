@@ -1,156 +1,76 @@
 package com.example.island
 
-import android.accessibilityservice.AccessibilityService
-import android.content.*
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.os.*
-import android.view.*
-import android.view.accessibility.AccessibilityEvent
-import android.widget.*
+import android.content.Context
+import android.graphics.*
+import android.os.SystemClock
+import android.view.View
+import android.widget.FrameLayout
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.sin
 
-class IslandService : AccessibilityService(),
-    SharedPreferences.OnSharedPreferenceChangeListener {
+class IslandShape(context: Context) : FrameLayout(context) {
+    var drop = false
+    var open = false
+    private val path = Path()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+    init { setWillNotDraw(false) }
 
-    private lateinit var wm: WindowManager
-    private lateinit var prefs: SharedPreferences
-    private lateinit var camera: CameraManager
-    private lateinit var island: LinearLayout
-    private lateinit var label: TextView
-    private lateinit var torchButton: Button
-    private lateinit var params: WindowManager.LayoutParams
-    private val handler = Handler(Looper.getMainLooper())
-    private val collapseTask = Runnable { expanded = false; render() }
-    private var flashId: String? = null
-    private var expanded = false
-    private var charging = false
-    private var percent = 0
-    private var torchOn = false
-    private var ready = false
-
-    private val battery = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
-            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            val justPlugged = plugged && !charging
-            charging = plugged
-            percent = level * 100 / scale
-            if (justPlugged) {
-                expand(3000)
-                label.scaleX = 0.5f
-                label.scaleY = 0.5f
-                label.animate().scaleX(1f).scaleY(1f).setDuration(600).start()
-            } else render()
+    override fun draw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val r = min(h / 2, 40 * resources.displayMetrics.density)
+        path.reset()
+        if (drop && !open) {
+            path.moveTo(0f, 0f)
+            path.cubicTo(w * .22f, 0f, w * .14f, h, w * .5f, h)
+            path.cubicTo(w * .86f, h, w * .78f, 0f, w, 0f)
+            path.close()
+        } else {
+            val t = if (drop) 0f else r
+            path.addRoundRect(0f, 0f, w, h,
+                floatArrayOf(t, t, t, t, r, r, r, r), Path.Direction.CW)
         }
+        canvas.save()
+        canvas.clipPath(path)
+        canvas.drawPath(path, paint)
+        super.draw(canvas)
+        canvas.restore()
     }
+}
 
-    private val torch = object : CameraManager.TorchCallback() {
-        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-            if (cameraId == flashId) {
-                torchOn = enabled
-                render()
-            }
-        }
+class Ring(context: Context) : View(context) {
+    var percent = 0
+    var charging = false
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(canvas: Canvas) {
+        val s = width.toFloat()
+        val e = s * .08f
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = e
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.color = Color.DKGRAY
+        canvas.drawArc(e, e, s - e, s - e, 0f, 360f, false, paint)
+        paint.color = if (charging) Color.GREEN else Color.WHITE
+        canvas.drawArc(e, e, s - e, s - e, -90f, percent * 3.6f, false, paint)
+        paint.style = Paint.Style.FILL
+        paint.textAlign = Paint.Align.CENTER
+        paint.textSize = s * .28f
+        canvas.drawText("$percent", s / 2, s * .6f, paint)
     }
+}
 
-    override fun onServiceConnected() {
-        if (ready) return
-        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        camera = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        prefs = getSharedPreferences("island", Context.MODE_PRIVATE)
-        flashId = runCatching {
-            camera.cameraIdList.firstOrNull {
-                camera.getCameraCharacteristics(it)
-                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            }
-        }.getOrNull()
+class Bars(context: Context) : View(context) {
+    private val paint = Paint().apply { color = Color.GREEN }
 
-        label = TextView(this).apply { setTextColor(Color.WHITE) }
-        torchButton = Button(this).apply {
-            setOnClickListener {
-                flashId?.let { id -> runCatching { camera.setTorchMode(id, !torchOn) } }
-                expand(5000)
-            }
+    override fun onDraw(canvas: Canvas) {
+        val time = SystemClock.uptimeMillis() / 150.0
+        val w = width / 5f
+        for (i in 0..2) {
+            val h = height * (.3f + .7f * abs(sin(time + i * 1.7)).toFloat())
+            canvas.drawRect(i * w * 2, (height - h) / 2, i * w * 2 + w, (height + h) / 2, paint)
         }
-        island = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.BLACK)
-                cornerRadius = dp(40).toFloat()
-            }
-            addView(label, LinearLayout.LayoutParams(-2, -2))
-            addView(torchButton, LinearLayout.LayoutParams(-2, -2))
-            setOnClickListener {
-                if (expanded) collapseTask.run() else expand(5000)
-            }
-        }
-        params = WindowManager.LayoutParams(
-            0, 0,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        )
-        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        if (Build.VERSION.SDK_INT >= 28) {
-            params.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        wm.addView(island, params)
-        ready = true
-        render()
-        prefs.registerOnSharedPreferenceChangeListener(this)
-        registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        camera.registerTorchCallback(torch, handler)
-    }
-
-    private fun expand(time: Long) {
-        expanded = true
-        handler.removeCallbacks(collapseTask)
-        handler.postDelayed(collapseTask, time)
-        render()
-    }
-
-    private fun render() {
-        if (!ready) return
-        params.width = dp(if (expanded) 280 else prefs.getInt("width", 120).coerceAtLeast(60))
-        params.height = dp(if (expanded) 130 else prefs.getInt("height", 32).coerceAtLeast(20))
-        params.x = dp(prefs.getInt("x", 150) - 150)
-        params.y = dp(prefs.getInt("y", 6))
-        label.text = when {
-            charging -> if (expanded) "⚡ Charging $percent%" else "⚡$percent%"
-            expanded -> "Battery $percent%"
-            else -> ""
-        }
-        label.textSize = if (expanded) 16f else 11f
-        torchButton.text = if (torchOn) "Torch OFF" else "Torch ON"
-        torchButton.visibility = if (expanded && flashId != null) View.VISIBLE else View.GONE
-        island.gravity =
-            if (expanded) Gravity.CENTER else Gravity.START or Gravity.CENTER_VERTICAL
-        island.setPadding(dp(10), if (expanded) dp(16) else 0, dp(10), 0)
-        wm.updateViewLayout(island, params)
-    }
-
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-
-    override fun onSharedPreferenceChanged(p: SharedPreferences?, key: String?) = render()
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
-
-    override fun onDestroy() {
-        if (ready) {
-            ready = false
-            handler.removeCallbacks(collapseTask)
-            prefs.unregisterOnSharedPreferenceChangeListener(this)
-            unregisterReceiver(battery)
-            camera.unregisterTorchCallback(torch)
-            wm.removeView(island)
-        }
-        super.onDestroy()
+        postInvalidateDelayed(80)
     }
 }
