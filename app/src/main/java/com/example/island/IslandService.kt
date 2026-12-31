@@ -4,10 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.app.KeyguardManager
 import android.content.*
 import android.content.res.Configuration
 import android.graphics.*
-import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.MediaMetadata
@@ -33,10 +33,13 @@ class IslandService : AccessibilityService(),
     private lateinit var shape: ShapeView
     private lateinit var content: FrameLayout
     private lateinit var musicPanel: LinearLayout
-    private lateinit var idlePanel: LinearLayout
     private lateinit var batteryPanel: LinearLayout
+    private lateinit var torchView: TorchView
     private lateinit var compact: FrameLayout
+    private lateinit var lockView: LockView
+    private lateinit var faceView: FaceView
     private lateinit var strip: LinearLayout
+    private lateinit var stripTorch: TorchIcon
     private lateinit var stripText: TextView
     private lateinit var stripPct: TextView
     private lateinit var stripIcon: BatteryView
@@ -54,23 +57,26 @@ class IslandService : AccessibilityService(),
     private lateinit var remaining: TextView
     private lateinit var progress: ProgressView
     private lateinit var playIcon: IconView
-    private lateinit var idleText: TextView
-    private lateinit var torchButton: TextView
-    private lateinit var ring: RingView
     private lateinit var params: WindowManager.LayoutParams
     private val handler = Handler(Looper.getMainLooper())
     private val collapseTask = Runnable { collapse() }
     private val bannerEnd = Runnable { endBanner() }
+    private val unlockEnd = Runnable { endUnlock() }
     private var animator: ValueAnimator? = null
     private var controller: MediaController? = null
     private var flashId: String? = null
+    private var maxTorch = 1
+    private var torchLevel = 1f
     private var listening = false
     private var playing = false
     private var expanded = false
     private var charging = false
     private var full = false
     private var banner = false
-    private var batteryCard = false
+    private var bannerKind = "battery"
+    private var cardKind = "music"
+    private var locked = false
+    private var unlocking = false
     private var percent = 100
     private var torchOn = false
     private var ready = false
@@ -80,6 +86,7 @@ class IslandService : AccessibilityService(),
     private val dropShape get() = drop && (expanded || !banner)
     private val red = Color.rgb(255, 69, 58)
     private val green = Color.rgb(48, 209, 88)
+    private val lilac = Color.rgb(215, 205, 255)
 
     private val tick = object : Runnable {
         override fun run() {
@@ -103,9 +110,9 @@ class IslandService : AccessibilityService(),
                 (status == BatteryManager.BATTERY_STATUS_FULL || percent >= 100)
 
             if ((charging && !wasPlugged) || (low && !wasLow) || (full && !wasFull)) {
-                showBanner()
+                showBanner("battery")
             } else {
-                if (wasPlugged && !plugged && banner) {
+                if (wasPlugged && !plugged && banner && bannerKind == "battery") {
                     handler.removeCallbacks(bannerEnd)
                     banner = false
                 }
@@ -114,12 +121,35 @@ class IslandService : AccessibilityService(),
         }
     }
 
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    locked = keyguard.isKeyguardLocked
+                    refresh()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    handler.removeCallbacks(unlockEnd)
+                    unlocking = false
+                    locked = false
+                    collapse()
+                    refresh()
+                }
+                Intent.ACTION_USER_PRESENT -> showUnlock()
+            }
+        }
+    }
+
     private val torch = object : CameraManager.TorchCallback() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-            if (cameraId == flashId) {
-                torchOn = enabled
-                refresh()
+            if (cameraId != flashId) return
+            torchOn = enabled
+            if (!enabled && banner && bannerKind == "torch") {
+                handler.removeCallbacks(bannerEnd)
+                endBanner()
             }
+            refresh()
         }
     }
 
@@ -138,12 +168,17 @@ class IslandService : AccessibilityService(),
         camera = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         sessions = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         prefs = getSharedPreferences("island", Context.MODE_PRIVATE)
-        flashId = runCatching {
-            camera.cameraIdList.firstOrNull {
+        runCatching {
+            flashId = camera.cameraIdList.firstOrNull {
                 camera.getCameraCharacteristics(it)
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
-        }.getOrNull()
+            val id = flashId
+            if (id != null && Build.VERSION.SDK_INT >= 33) {
+                maxTorch = camera.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+            }
+        }
         build()
         params = WindowManager.LayoutParams(
             0, 0,
@@ -165,6 +200,11 @@ class IslandService : AccessibilityService(),
         connectMusic()
         prefs.registerOnSharedPreferenceChangeListener(this)
         registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
         camera.registerTorchCallback(torch, handler)
     }
 
@@ -249,30 +289,6 @@ class IslandService : AccessibilityService(),
             addView(controls, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
 
-        ring = RingView()
-        idleText = label(16f, Color.WHITE)
-        torchButton = label(15f, Color.WHITE).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                cornerRadius = dp(22).toFloat()
-                setColor(Color.rgb(44, 44, 46))
-            }
-            setOnClickListener {
-                flashId?.let { runCatching { camera.setTorchMode(it, !torchOn) } }
-                expand(6000)
-            }
-        }
-        idlePanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(36), 0, 0)
-            addView(ring, LinearLayout.LayoutParams(dp(44), dp(44)))
-            addView(idleText, LinearLayout.LayoutParams(-2, -2))
-            addView(torchButton, LinearLayout.LayoutParams(dp(160), dp(44)).apply {
-                topMargin = dp(8)
-            })
-        }
-
         cardTitle = label(20f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
         cardInfo = label(13f, Color.GRAY).apply { maxLines = 2 }
         cardPct = label(28f, green).apply { typeface = Typeface.DEFAULT_BOLD }
@@ -290,11 +306,12 @@ class IslandService : AccessibilityService(),
             addView(cardIcon, LinearLayout.LayoutParams(dp(52), dp(26)))
         }
 
+        torchView = TorchView()
         content = FrameLayout(this).apply {
             visibility = View.GONE
             addView(musicPanel, FrameLayout.LayoutParams(-1, -1))
-            addView(idlePanel, FrameLayout.LayoutParams(-1, -1))
             addView(batteryPanel, FrameLayout.LayoutParams(-1, -1))
+            addView(torchView, FrameLayout.LayoutParams(-1, -1))
         }
 
         miniArt = artView(7)
@@ -305,52 +322,151 @@ class IslandService : AccessibilityService(),
             addView(miniWave)
         }
 
+        stripTorch = TorchIcon()
         stripText = label(14f, Color.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
         stripPct = label(14f, green).apply { typeface = Typeface.DEFAULT_BOLD }
         stripIcon = BatteryView()
         strip = LinearLayout(this).apply {
             visibility = View.GONE
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(12), 0)
+            setPadding(dp(14), 0, dp(14), 0)
+            addView(stripTorch, LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+                rightMargin = dp(8)
+            })
             addView(stripText, LinearLayout.LayoutParams(0, -2, 1f))
             addView(stripPct, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
             addView(stripIcon, LinearLayout.LayoutParams(dp(28), dp(14)))
         }
 
+        lockView = LockView().apply { visibility = View.GONE }
+        faceView = FaceView().apply { visibility = View.GONE }
+
         shape = ShapeView()
         shape.addView(compact)
         shape.addView(strip)
+        shape.addView(lockView)
+        shape.addView(faceView,
+            FrameLayout.LayoutParams(dp(84), dp(84), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         shape.addView(content)
-        shape.setOnClickListener { if (expanded) collapse() else expand(6000) }
+        shape.setOnClickListener { tap() }
+        shape.setOnLongClickListener {
+            longPress()
+            true
+        }
     }
 
-    private fun showBanner() {
-        if (!ready) return
-        banner = true
-        handler.removeCallbacks(bannerEnd)
-        handler.postDelayed(bannerEnd, 5000)
-        if (expanded) {
-            refresh()
-            return
+    private fun hasSong() =
+        controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) != null
+
+    private fun nextCard(): String? = when {
+        banner && bannerKind == "torch" -> "torch"
+        banner && (charging || low) -> "battery"
+        torchOn -> "torch"
+        hasSong() -> "music"
+        charging || low -> "battery"
+        else -> null
+    }
+
+    private fun tap() {
+        when {
+            expanded -> collapse()
+            unlocking -> return
+            nextCard() != null -> expand(6000)
+            else -> bubble()
         }
+    }
+
+    private fun longPress() {
+        val id = flashId ?: return
+        if (expanded || unlocking) return
+        val turnOn = !torchOn
+        if (runCatching { camera.setTorchMode(id, turnOn) }.isFailure) return
+        torchOn = turnOn
+        torchLevel = 1f
+        if (turnOn) showBanner("torch")
+        else {
+            handler.removeCallbacks(bannerEnd)
+            if (banner && bannerKind == "torch") endBanner() else refresh()
+            bubble()
+        }
+    }
+
+    private fun bubble() {
+        shape.animate().cancel()
+        shape.pivotX = shape.width / 2f
+        shape.pivotY = 0f
+        shape.animate().scaleX(1.08f).scaleY(1.08f).setDuration(110)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                shape.animate().scaleX(1f).scaleY(1f).setDuration(280)
+                    .setInterpolator(OvershootInterpolator(3f)).start()
+            }.start()
+    }
+
+    private fun resetBubble() {
+        shape.animate().cancel()
+        shape.scaleX = 1f
+        shape.scaleY = 1f
+    }
+
+    private fun grow() {
+        resetBubble()
         animator?.cancel()
         val oldW = shape.shapeW
         val oldH = shape.shapeH
-        refresh()
+        settle()
         val (w, h) = collapsedSize()
         shape.shapeW = oldW
         shape.shapeH = oldH
-        strip.alpha = 0f
-        strip.animate().alpha(1f).setStartDelay(150).setDuration(200).start()
         morph(w, h, true)
+    }
+
+    private fun shrink() {
+        val (w, h) = collapsedSize()
+        morph(w, h, false)
+    }
+
+    private fun showBanner(kind: String) {
+        if (!ready || unlocking) {
+            refresh()
+            return
+        }
+        banner = true
+        bannerKind = kind
+        handler.removeCallbacks(bannerEnd)
+        handler.postDelayed(bannerEnd, 4000)
+        refresh()
+        if (expanded) return
+        strip.alpha = 0f
+        grow()
+        strip.animate().alpha(1f).setStartDelay(150).setDuration(200).start()
     }
 
     private fun endBanner() {
         banner = false
-        if (!ready || expanded) return
+        if (!ready || expanded || unlocking) return
         strip.visibility = View.GONE
-        val (w, h) = collapsedSize()
-        morph(w, h, false)
+        shrink()
+    }
+
+    private fun showUnlock() {
+        if (!ready) return
+        locked = false
+        if (expanded) return
+        handler.removeCallbacks(bannerEnd)
+        handler.removeCallbacks(unlockEnd)
+        banner = false
+        unlocking = true
+        grow()
+        faceView.play()
+        handler.postDelayed(unlockEnd, 1900)
+    }
+
+    private fun endUnlock() {
+        unlocking = false
+        if (!ready || expanded) return
+        faceView.visibility = View.GONE
+        shrink()
     }
 
     private fun batteryTitle() = when {
@@ -381,21 +497,23 @@ class IslandService : AccessibilityService(),
     }
 
     private fun collapsedSize(): Pair<Int, Int> {
+        if (unlocking) return Pair(dp(84), dp(84))
         val userH = dp(prefs.getInt("height", 32).coerceAtLeast(20))
         if (banner) {
-            val screen = resources.displayMetrics.widthPixels
-            return Pair(minOf(screen - dp(24), dp(340)), maxOf(userH, dp(38)))
+            val wide = resources.displayMetrics.widthPixels
+            return Pair(minOf(wide - dp(24), dp(340)), maxOf(userH, dp(38)))
         }
-        if (!drop) {
-            var w = dp(prefs.getInt("width", 120).coerceAtLeast(60))
-            if (playing) w = w.coerceAtLeast(dp(200))
-            else if (charging || low) w = w.coerceAtLeast(dp(160))
-            return Pair(w, userH)
+        if (drop) {
+            val cam = cameraRect()
+            val w = dp(150 + (prefs.getInt("dropW", 20) - 20) * 3)
+                .coerceAtLeast((cam?.width() ?: 0) + dp(24))
+            val h = (cam?.bottom ?: dp(30)) + dp(prefs.getInt("dropH", 20) - 20)
+            return Pair(w, h.coerceAtLeast(dp(20)))
         }
-        val cam = cameraRect()
-        val w = (cam?.width() ?: dp(32)) + dp(prefs.getInt("dropW", 20) - 12)
-        val h = (cam?.bottom ?: dp(30)) + dp(prefs.getInt("dropH", 20) - 14)
-        return Pair(w.coerceAtLeast(dp(16)), h.coerceAtLeast(dp(16)))
+        var w = dp(prefs.getInt("width", 120).coerceAtLeast(60))
+        if (playing || locked) w = w.coerceAtLeast(dp(200))
+        else if (charging || low || torchOn) w = w.coerceAtLeast(dp(160))
+        return Pair(w, userH)
     }
 
     private fun place(w: Int, h: Int) {
@@ -420,14 +538,17 @@ class IslandService : AccessibilityService(),
         wm.addView(shape, params)
     }
 
+    private fun centred(w: Int, h: Int) =
+        FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+
     private fun settle() {
         val (w, h) = collapsedSize()
         content.visibility = View.GONE
+        val idle = !banner && !unlocking && !locked
 
-        if (!banner && !drop && playing) {
+        if (idle && !drop && playing) {
             val size = (h - dp(8)).coerceAtLeast(dp(14))
-            compact.layoutParams =
-                FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            compact.layoutParams = centred(w, h)
             miniArt.layoutParams =
                 FrameLayout.LayoutParams(size, size, Gravity.START or Gravity.CENTER_VERTICAL)
                     .apply { leftMargin = dp(8) }
@@ -439,19 +560,40 @@ class IslandService : AccessibilityService(),
             compact.visibility = View.GONE
         }
 
-        if (banner || (!drop && !playing && (charging || low))) {
-            strip.layoutParams =
-                FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-            stripText.text = if (banner) batteryTitle() else if (charging) "⚡" else ""
+        val power = charging || low
+        if (banner || (idle && !drop && !playing && (power || torchOn))) {
+            val torchStrip =
+                if (banner) bannerKind == "torch" else torchOn && !power
+            strip.layoutParams = centred(w, h)
+            stripTorch.visibility = if (torchStrip) View.VISIBLE else View.GONE
+            stripText.text = when {
+                banner && torchStrip -> "Flashlight"
+                banner -> batteryTitle()
+                charging && !torchStrip -> "⚡"
+                else -> ""
+            }
+            stripPct.text = if (torchStrip) "On" else "$percent%"
+            stripPct.setTextColor(
+                if (torchStrip) lilac else if (low) red else green)
+            stripPct.visibility = if (torchStrip && !banner) View.GONE else View.VISIBLE
+            stripIcon.visibility = if (torchStrip) View.GONE else View.VISIBLE
+            stripIcon.invalidate()
             strip.visibility = View.VISIBLE
         } else {
             strip.visibility = View.GONE
         }
 
+        if (locked && !banner && !unlocking) {
+            lockView.layoutParams = centred(w, h)
+            lockView.visibility = View.VISIBLE
+        } else {
+            lockView.visibility = View.GONE
+        }
+        faceView.visibility = if (unlocking) View.VISIBLE else View.GONE
+
         shape.shapeW = w.toFloat()
         shape.shapeH = h.toFloat()
-        val windowW = if (banner) w + dp(16) else if (drop) w * 2 else w
-        place(windowW, h)
+        place(w + dp(32), h + dp(10))
         shape.invalidate()
     }
 
@@ -464,25 +606,28 @@ class IslandService : AccessibilityService(),
             refresh()
             return
         }
-        val hasSong =
-            controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) != null
-        batteryCard = (charging || low) && (banner || !hasSong)
+        cardKind = nextCard() ?: return
         expanded = true
+        resetBubble()
         animator?.cancel()
         compact.visibility = View.GONE
         strip.visibility = View.GONE
+        lockView.visibility = View.GONE
+        faceView.visibility = View.GONE
 
-        val screen = resources.displayMetrics.widthPixels
-        val cardW = screen - dp(24)
-        val cardH = if (batteryCard) dp(112) else dp(178)
-        content.layoutParams =
-            FrameLayout.LayoutParams(cardW, cardH, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-        place(screen, cardH + dp(20))
+        val wide = resources.displayMetrics.widthPixels
+        val cardW = if (cardKind == "torch") dp(210) else wide - dp(24)
+        val cardH = when (cardKind) {
+            "torch" -> dp(260)
+            "battery" -> dp(112)
+            else -> dp(178)
+        }
+        content.layoutParams = centred(cardW, cardH)
+        place(wide, cardH + dp(20))
 
         content.animate().cancel()
         content.visibility = View.VISIBLE
         content.alpha = 0f
-        content.translationX = 0f
         content.translationY = -dp(12).toFloat()
         content.animate().alpha(1f).translationY(0f)
             .setStartDelay(100).setDuration(220).start()
@@ -494,11 +639,11 @@ class IslandService : AccessibilityService(),
         if (!expanded) return
         expanded = false
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(collapseTask)
         content.animate().cancel()
         content.animate().alpha(0f).setStartDelay(0).setDuration(100)
             .withEndAction { content.visibility = View.GONE }.start()
-        val (w, h) = collapsedSize()
-        morph(w, h, false)
+        shrink()
     }
 
     private fun morph(w: Int, h: Int, opening: Boolean) {
@@ -517,7 +662,9 @@ class IslandService : AccessibilityService(),
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!opening && !expanded) handler.post { if (!expanded) settle() }
+                    if (!opening) handler.post {
+                        if (!expanded && animator?.isRunning != true) settle()
+                    }
                 }
             })
             start()
@@ -548,12 +695,11 @@ class IslandService : AccessibilityService(),
         if (!ready) return
         playing = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
         val data = controller?.metadata
-        val song = data?.getString(MediaMetadata.METADATA_KEY_TITLE)
         val cover = data?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: data?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: data?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
 
-        title.text = song ?: ""
+        title.text = data?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         artist.text = data?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
         bigArt.setImageBitmap(cover)
         miniArt.setImageBitmap(cover)
@@ -563,26 +709,16 @@ class IslandService : AccessibilityService(),
         bigWave.invalidate()
         miniWave.invalidate()
 
-        val color = if (low) red else green
-        stripPct.text = "$percent%"
-        stripPct.setTextColor(color)
         cardPct.text = "$percent%"
-        cardPct.setTextColor(color)
+        cardPct.setTextColor(if (low) red else green)
         cardTitle.text = batteryTitle()
         cardInfo.text = chargeInfo()
-        stripIcon.invalidate()
         cardIcon.invalidate()
 
-        val showBattery = batteryCard && (charging || low)
-        batteryPanel.visibility = if (showBattery) View.VISIBLE else View.GONE
-        musicPanel.visibility =
-            if (!showBattery && song != null) View.VISIBLE else View.GONE
-        idlePanel.visibility =
-            if (!showBattery && song == null) View.VISIBLE else View.GONE
-        idleText.text = "Battery $percent%"
-        torchButton.text = if (torchOn) "Torch OFF" else "Torch ON"
-        torchButton.visibility = if (flashId != null) View.VISIBLE else View.GONE
-        ring.invalidate()
+        musicPanel.visibility = if (cardKind == "music") View.VISIBLE else View.GONE
+        batteryPanel.visibility = if (cardKind == "battery") View.VISIBLE else View.GONE
+        torchView.visibility = if (cardKind == "torch") View.VISIBLE else View.GONE
+        torchView.invalidate()
 
         handler.removeCallbacks(tick)
         if (expanded) handler.post(tick)
@@ -620,6 +756,180 @@ class IslandService : AccessibilityService(),
     private fun clock(ms: Long): String {
         val seconds = ms / 1000
         return "%d:%02d".format(seconds / 60, seconds % 60)
+    }
+
+    private fun applyTorch() {
+        val id = flashId ?: return
+        runCatching {
+            if (torchLevel <= 0f) camera.setTorchMode(id, false)
+            else if (Build.VERSION.SDK_INT >= 33 && maxTorch > 1) {
+                val strength = Math.ceil((torchLevel * maxTorch).toDouble()).toInt()
+                camera.turnOnTorchWithStrengthLevel(id, strength.coerceIn(1, maxTorch))
+            } else camera.setTorchMode(id, true)
+        }
+    }
+
+    private fun drawTorch(canvas: Canvas, paint: Paint, x: Float, top: Float, s: Float) {
+        canvas.drawRoundRect(x - s * .5f, top, x + s * .5f, top + s * .45f,
+            s * .12f, s * .12f, paint)
+        val neck = Path()
+        neck.moveTo(x - s * .5f, top + s * .55f)
+        neck.lineTo(x + s * .5f, top + s * .55f)
+        neck.lineTo(x + s * .28f, top + s * .95f)
+        neck.lineTo(x - s * .28f, top + s * .95f)
+        neck.close()
+        canvas.drawPath(neck, paint)
+        canvas.drawRoundRect(x - s * .28f, top + s * .9f, x + s * .28f, top + s * 2f,
+            s * .14f, s * .14f, paint)
+    }
+
+    private inner class TorchIcon : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            paint.color = Color.rgb(90, 85, 110)
+            canvas.drawCircle(width / 2f, height / 2f, width / 2f, paint)
+            paint.color = Color.WHITE
+            drawTorch(canvas, paint, width / 2f, height * .2f, height * .3f)
+        }
+    }
+
+    private inner class TorchView : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var startY = 0f
+        private var startLevel = 1f
+        private var dragged = false
+
+        override fun onDraw(canvas: Canvas) {
+            val x = width / 2f
+            val level = if (torchOn) torchLevel else 0f
+            val lamp = height * .58f
+
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(2).toFloat()
+            paint.color = Color.GRAY
+            canvas.drawArc(RectF(x - dp(70), dp(52).toFloat(), x + dp(70), dp(150).toFloat()),
+                230f, 80f, false, paint)
+            canvas.drawCircle(x + dp(62), dp(70).toFloat(), dp(4).toFloat(), paint)
+
+            paint.style = Paint.Style.FILL
+            val beam = Path()
+            beam.moveTo(x - dp(10), lamp)
+            beam.lineTo(x - dp(65), dp(60).toFloat())
+            beam.lineTo(x + dp(65), dp(60).toFloat())
+            beam.lineTo(x + dp(10), lamp)
+            beam.close()
+            paint.shader = LinearGradient(0f, lamp, 0f, dp(60).toFloat(),
+                Color.argb((200 * level).toInt(), 225, 220, 255), Color.TRANSPARENT,
+                Shader.TileMode.CLAMP)
+            canvas.drawPath(beam, paint)
+            paint.shader = null
+
+            val shade = 110 + (145 * level).toInt()
+            paint.color = Color.rgb(shade, shade, shade)
+            drawTorch(canvas, paint, x, lamp + dp(4), dp(30).toFloat())
+
+            paint.color = Color.GRAY
+            paint.textSize = dp(12).toFloat()
+            paint.textAlign = Paint.Align.CENTER
+            canvas.drawText("Swipe down to turn off", x, height - dp(14).toFloat(), paint)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = event.rawY
+                    startLevel = if (torchOn) torchLevel else 0f
+                    dragged = false
+                    handler.removeCallbacks(collapseTask)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val moved = event.rawY - startY
+                    if (Math.abs(moved) > dp(8)) dragged = true
+                    if (dragged) {
+                        torchLevel = (startLevel - moved / dp(150)).coerceIn(0f, 1f)
+                        torchOn = torchLevel > 0f
+                        applyTorch()
+                        invalidate()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!dragged) collapse()
+                    else handler.postDelayed(collapseTask, if (torchOn) 5000L else 700L)
+                }
+            }
+            return true
+        }
+    }
+
+    private inner class LockView : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            val x = dp(22).toFloat()
+            val y = height / 2f
+            val s = dp(5).toFloat()
+            paint.color = Color.LTGRAY
+            paint.style = Paint.Style.FILL
+            canvas.drawRoundRect(x - s, y - s * .3f, x + s, y + s * 1.3f, 4f, 4f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(2).toFloat()
+            canvas.drawArc(RectF(x - s * .65f, y - s * 1.4f, x + s * .65f, y + s * .3f),
+                180f, 180f, false, paint)
+        }
+    }
+
+    private inner class FaceView : View(this@IslandService) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var started = 0L
+
+        fun play() {
+            started = SystemClock.uptimeMillis()
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val t = (SystemClock.uptimeMillis() - started) / 1700f
+            val x = width / 2f
+            val y = height / 2f
+            val r = width * .28f
+            paint.color = green
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(3).toFloat()
+            paint.strokeCap = Paint.Cap.ROUND
+
+            if (t < .4f) {
+                val c = r * .7f
+                canvas.drawArc(RectF(x - r, y - r, x - r + c, y - r + c),
+                    180f, 90f, false, paint)
+                canvas.drawArc(RectF(x + r - c, y - r, x + r, y - r + c),
+                    270f, 90f, false, paint)
+                canvas.drawArc(RectF(x + r - c, y + r - c, x + r, y + r),
+                    0f, 90f, false, paint)
+                canvas.drawArc(RectF(x - r, y + r - c, x - r + c, y + r),
+                    90f, 90f, false, paint)
+                canvas.drawLine(x - r * .35f, y - r * .35f, x - r * .35f, y - r * .15f, paint)
+                canvas.drawLine(x + r * .35f, y - r * .35f, x + r * .35f, y - r * .15f, paint)
+                canvas.drawLine(x, y - r * .3f, x, y + r * .08f, paint)
+                canvas.drawArc(RectF(x - r * .45f, y - r * .2f, x + r * .45f, y + r * .45f),
+                    35f, 110f, false, paint)
+            } else {
+                canvas.drawCircle(x, y, r, paint)
+                if (t < .7f) {
+                    canvas.save()
+                    canvas.rotate((t - .4f) * 1200f, x, y)
+                    canvas.drawOval(RectF(x - r * .25f, y - r, x + r * .25f, y + r), paint)
+                    canvas.restore()
+                } else {
+                    val check = Path()
+                    check.moveTo(x - r * .45f, y)
+                    check.lineTo(x - r * .1f, y + r * .35f)
+                    check.lineTo(x + r * .48f, y - r * .3f)
+                    canvas.drawPath(check, paint)
+                }
+            }
+            if (t < 1f) postInvalidateOnAnimation()
+        }
     }
 
     private inner class BatteryView : View(this@IslandService) {
@@ -736,21 +1046,6 @@ class IslandService : AccessibilityService(),
         }
     }
 
-    private inner class RingView : View(this@IslandService) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        override fun onDraw(canvas: Canvas) {
-            val pad = dp(4).toFloat()
-            val box = RectF(pad, pad, width - pad, height - pad)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dp(4).toFloat()
-            paint.color = Color.DKGRAY
-            canvas.drawOval(box, paint)
-            paint.color = Color.WHITE
-            canvas.drawArc(box, -90f, percent * 3.6f, false, paint)
-        }
-    }
-
     private inner class ShapeView : FrameLayout(this@IslandService) {
         var shapeW = 0f
         var shapeH = 0f
@@ -767,18 +1062,26 @@ class IslandService : AccessibilityService(),
             val left = cx - w / 2
             val right = cx + w / 2
             paint.color = Color.BLACK
-            if (dropShape && !expanded && animator?.isRunning != true) {
+            val notch = dropShape && !expanded && !unlocking &&
+                animator?.isRunning != true
+            if (notch) {
+                // iPhone 13 style: curved shoulders, rounded bottom corners
+                val s = dp(8).toFloat()
+                val r = minOf(dp(20).toFloat(), h - s)
                 val path = Path()
-                path.moveTo(cx - w, 0f)
-                path.cubicTo(left, 0f, left, h * .15f, left, h * .45f)
-                path.cubicTo(left, h * .85f, cx - w * .3f, h, cx, h)
-                path.cubicTo(cx + w * .3f, h, right, h * .85f, right, h * .45f)
-                path.cubicTo(right, h * .15f, right, 0f, cx + w, 0f)
+                path.moveTo(left - s, 0f)
+                path.quadTo(left, 0f, left, s)
+                path.lineTo(left, h - r)
+                path.quadTo(left, h, left + r, h)
+                path.lineTo(right - r, h)
+                path.quadTo(right, h, right, h - r)
+                path.lineTo(right, s)
+                path.quadTo(right, 0f, right + s, 0f)
                 path.close()
                 canvas.drawPath(path, paint)
                 return
             }
-            val r = minOf(h / 2, dp(44).toFloat())
+            val r = minOf(h / 2, dp(if (unlocking) 28 else 44).toFloat())
             canvas.drawRoundRect(left, if (dropShape) -r else 0f, right, h, r, r, paint)
         }
     }
@@ -810,6 +1113,7 @@ class IslandService : AccessibilityService(),
             sessions.removeOnActiveSessionsChangedListener(sessionsListener)
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             unregisterReceiver(battery)
+            unregisterReceiver(screen)
             camera.unregisterTorchCallback(torch)
             wm.removeView(shape)
         }
