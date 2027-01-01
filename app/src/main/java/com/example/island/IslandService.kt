@@ -52,6 +52,7 @@ class IslandService : AccessibilityService(),
     val handler = Handler(Looper.getMainLooper())
 
     var scene = Scene(Stage.IDLE, "", 0, 0, null)
+    private var statusBar: StatusBarView? = null
     var shapeW = 0f
     var shapeH = 0f
     var fade = 1f
@@ -179,6 +180,8 @@ class IslandService : AccessibilityService(),
             unregisterReceiver(system)
             camera.unregisterTorchCallback(torchCallback)
             audio.unregisterAudioDeviceCallback(deviceCallback)
+            statusBar?.let { wm.removeView(it) }
+            statusBar = null
             wm.removeView(view)
         }
         super.onDestroy()
@@ -301,9 +304,11 @@ class IslandService : AccessibilityService(),
     }
 
     private val applyUpdate: Runnable = Runnable {
+        syncStatusBar()
         val next = decide()
         val old = scene
         scene = next
+        statusBar?.invalidate()
         if (shapeW == 0f) {
             shapeW = next.w.toFloat()
             shapeH = next.h.toFloat()
@@ -315,6 +320,44 @@ class IslandService : AccessibilityService(),
             if (animator?.isRunning != true) place(next.w, next.h)
             view.invalidate()
         }
+    }
+
+    // The replacement status bar sits underneath the island and ignores touches
+    private fun syncStatusBar() {
+        val wanted = prefs.getBoolean("sbOn", false) &&
+            resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
+        val current = statusBar
+        if (!wanted) {
+            if (current != null) {
+                wm.removeView(current)
+                statusBar = null
+            }
+            return
+        }
+        if (current != null) return
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val height = if (id > 0) resources.getDimensionPixelSize(id) else dp(32)
+        val bar = StatusBarView(this)
+        val layout = WindowManager.LayoutParams(
+            screenW, height,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        layout.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        layout.windowAnimations = 0
+        if (Build.VERSION.SDK_INT >= 28) {
+            layout.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        wm.addView(bar, layout)
+        statusBar = bar
+        // Add the island again so it stays on top
+        wm.removeViewImmediate(view)
+        wm.addView(view, params)
     }
 
     private fun morph(target: Scene, changed: Boolean) {
@@ -355,8 +398,9 @@ class IslandService : AccessibilityService(),
         view.visibility = if (gone) View.GONE else View.VISIBLE
         val big = scene.stage == Stage.CARD
         val side = if (scene.second != null) (scene.h + dp(8)) * 2 else 0
-        val winW = if (big) screenW else w + side + dp(24)
-        val winH = h + dp(14)
+        val room = if (on("shadow")) dp(prefs.getInt("shadowSize", 14)) else 0
+        val winW = if (big) screenW else w + side + dp(24) + room * 2
+        val winH = h + dp(14) + room
         val cam = camRect()
         val x = if (drop) {
             if (big) 0 else (cam?.centerX()?.minus(screenW / 2) ?: 0) +
