@@ -1,9 +1,13 @@
 package com.example.island
 
+import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -109,6 +113,13 @@ class MainActivity : Activity() {
         }
         slider("Solidness", "opacity", 100, 100)
 
+        section("SHADOW")
+        toggle("Shadow behind the island", "shadow", true)
+        slider("Shadow size", "shadowSize", 30, 14)
+        slider("Shadow darkness", "shadowDark", 30, 14)
+
+        statusBarSection()
+
         section("ANIMATION")
         slider("Duration (ms)", "speed", 900, 420)
         slider("Bounciness", "bounce", 30, 10)
@@ -153,6 +164,7 @@ class MainActivity : Activity() {
 
         section("RESET")
         box.addView(chip("Restore default settings", Color.rgb(70, 20, 20), Color.WHITE) {
+            if (canHide()) hideIcons(false)
             prefs.edit().clear().apply()
             build()
         }, LinearLayout.LayoutParams(-1, dp(44)))
@@ -165,6 +177,50 @@ class MainActivity : Activity() {
         }
         setContentView(scroll)
         scroll.post { scroll.scrollTo(0, old) }
+    }
+
+    private fun statusBarSection() {
+        section("STATUS BAR")
+        toggle("Show island status bar", "sbOn", false)
+        toggle("Black icons (for light screens)", "sbDark", false)
+        toggle("Solid background", "sbSolid", false)
+        toggle("Percentage inside battery", "sbPct", true)
+        slider("Side spacing", "sbPad", 50, 22)
+        if (canHide()) {
+            val row = LinearLayout(this)
+            listOf("Hide system icons" to true, "Restore icons" to false).forEach {
+                row.addView(chip(it.first, Color.rgb(44, 44, 46), Color.WHITE) {
+                    hideIcons(it.second)
+                }, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                    setMargins(dp(3), dp(6), dp(3), 0)
+                })
+            }
+            box.addView(row)
+        } else {
+            val command = "adb shell pm grant $packageName " +
+                "android.permission.WRITE_SECURE_SETTINGS"
+            label(box, "To hide the system icons, run this once with wireless " +
+                "debugging, then reopen this app:\n\n$command", 13f, Color.LTGRAY, false)
+            box.addView(chip("Copy command", Color.rgb(44, 44, 46), Color.WHITE) {
+                val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clip.setPrimaryClip(ClipData.newPlainText("adb", command))
+            }, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+    }
+
+    private fun canHide() =
+        checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun hideIcons(hide: Boolean) {
+        val icons = "clock,battery,wifi,mobile,airplane,bluetooth,alarm_clock,volume," +
+            "zen,vpn,hotspot,rotate,location,data_saver,nfc,headset"
+        val worked = runCatching {
+            Settings.Secure.putString(
+                contentResolver, "icon_blacklist", if (hide) icons else "")
+        }.getOrDefault(false)
+        Toast.makeText(this, if (worked) "Done" else "Your phone refused this",
+            Toast.LENGTH_SHORT).show()
     }
 
     private fun enabled(key: String) =
