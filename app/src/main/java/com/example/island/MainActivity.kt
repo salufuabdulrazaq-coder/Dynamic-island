@@ -95,15 +95,15 @@ class MainActivity : Activity() {
         box.addView(colors)
         toggle("Glowing outline", "glow", false)
 
-        if (prefs.getBoolean("drop", false)) {
-            section("NOTCH SIZE & POSITION")
-            slider("Width", "dropW", 60, 20)
-            slider("Depth", "dropH", 60, 20)
-            slider("Left / Right", "dropX", 100, 50)
+        val notch = prefs.getBoolean("drop", false)
+        section("SIZE & POSITION")
+        slider("Width", "width", 220, 120)
+        slider("Height", "height", 60, 34)
+        if (notch) {
+            slider("Notch extra width (20 = none)", "dropW", 60, 20)
+            slider("Notch extra depth (20 = none)", "dropH", 60, 20)
+            slider("Move over camera", "dropX", 100, 50)
         } else {
-            section("ISLAND SIZE & POSITION")
-            slider("Width", "width", 220, 120)
-            slider("Height", "height", 60, 34)
             slider("Up / Down", "y", 80, 6)
             slider("Left / Right", "x", 300, 150)
         }
@@ -120,7 +120,7 @@ class MainActivity : Activity() {
         section("FEATURES")
         listOf(
             "Music" to "f_music", "Charging & low battery" to "f_charge",
-            "Flashlight" to "f_torch", "Swipe-down timer" to "f_timer",
+            "Flashlight" to "f_torch", "Timer" to "f_timer",
             "Unlock animation" to "f_unlock", "Calls" to "f_call",
             "Notifications" to "f_notif", "Live progress" to "f_live",
             "Volume bar" to "f_volume", "Silent / Ring" to "f_ring",
@@ -131,7 +131,8 @@ class MainActivity : Activity() {
         listOf(
             "Charging" to "charge", "Silent / Ring" to "silent", "Volume" to "volume",
             "Headphones" to "device", "Unlock" to "unlock", "Notification" to "note",
-            "1-minute timer" to "timer", "Flashlight" to "torch"
+            "1-minute timer" to "timer", "Flashlight" to "torch",
+            "Set timer" to "timerset"
         ).chunked(2).forEach { pair ->
             val row = LinearLayout(this)
             pair.forEach { (name, command) ->
@@ -145,7 +146,7 @@ class MainActivity : Activity() {
         }
 
         section("GESTURES")
-        label(box, "Hold empty island: flashlight\nSwipe down on empty island: timer\n" +
+        label(box, "Hold empty island: flashlight\nSwipe down on the island: set a timer\n" +
             "Tap or hold an activity: expand\nSwipe sideways: switch or hide\n" +
             "Tap empty island: bounce and restore hidden\nSwipe up: close",
             14f, Color.LTGRAY, false)
