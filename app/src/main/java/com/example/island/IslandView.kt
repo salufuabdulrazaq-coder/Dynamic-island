@@ -256,7 +256,8 @@ class IslandView(private val s: IslandService) : View(s) {
         if (s.drop) {
             val flare = d(8f)
             val small = scene.stage == Stage.IDLE || scene.stage == Stage.COMPACT
-            val r = minOf(if (small) d(20f) else d(34f), box.height() - flare)
+            val r = minOf(if (small) box.height() / 2 else d(42f),
+                box.height() - flare, box.width() / 2)
             path.reset()
             path.moveTo(box.left - flare, 0f)
             path.quadTo(box.left, 0f, box.left, flare)
@@ -349,7 +350,8 @@ class IslandView(private val s: IslandService) : View(s) {
     }
 
     private fun banner(c: Canvas, box: RectF, kind: String) {
-        val y = box.top + s.topInset() + (box.height() - s.topInset()) / 2
+        val inset = if (box.height() > s.topInset() + d(20f)) s.topInset() else 0
+        val y = box.top + inset + (box.height() - inset) / 2
         val l = box.left + d(18f)
         val r = box.right - d(18f)
         val base = y + d(5f)
@@ -547,24 +549,34 @@ class IslandView(private val s: IslandService) : View(s) {
         val r = box.right - d(20f)
         val y = top + d(44f)
         val mid = box.centerX()
-        val gap = d(8f)
-        for (i in -18..18) {
-            val minute = s.pickMinutes + i
-            if (minute < 1 || minute > 90) continue
+        val gap = d(6f)
+        // Two ticks for each minute, fading towards the edges
+        val half = ((box.width() / 2 - d(20f)) / gap).toInt()
+        val now = s.pickMinutes * 2
+        for (i in -half..half) {
+            val tick = now + i
+            if (tick < 0 || tick > 180) continue
             val x = mid + i * gap
-            val tall = if (minute % 5 == 0) d(10f) else d(6f)
-            val color = if (i <= 0) orange else dark
+            val near = 1f - Math.abs(i).toFloat() / (half + 1)
+            val strength = (80 + 175 * near).toInt()
+            val color = if (i <= 0) Color.argb(strength, 255, 159, 10)
+                else Color.argb(strength / 2, 255, 159, 10)
+            val tall = if (tick % 10 == 0) d(12f) else d(8f)
             c.drawLine(x, y - tall, x, y + tall, paint(color, 2f))
-            if (minute % 5 == 0) text(c, "$minute", x, y - d(16f), 10f, grey,
-                align = Paint.Align.CENTER)
+            if (tick % 10 == 0 && tick > 0) {
+                val ink = if (Math.abs(i) < 2) orange
+                    else Color.argb(strength, 142, 142, 147)
+                text(c, "${tick / 2}", x, y - d(18f), 11f, ink, true, Paint.Align.CENTER)
+            }
         }
+        c.drawLine(mid, y - d(13f), mid, y + d(13f), paint(Color.WHITE, 2.5f))
         text(c, "▲", mid, y + d(26f), 10f, Color.WHITE, align = Paint.Align.CENTER)
         zones.add(Zone(RectF(box.left, top, box.right, y + d(30f)), true) { x, first ->
             if (first == 1f) {
                 dialX = x
                 dialValue = s.pickMinutes
             }
-            s.pickMinutes = (dialValue - ((x - dialX) / gap).toInt()).coerceIn(1, 90)
+            s.pickMinutes = (dialValue - ((x - dialX) / (gap * 2)).toInt()).coerceIn(1, 90)
         })
         val by = top + d(120f)
         val start = RectF(l, by - d(20f), l + d(130f), by + d(20f))
