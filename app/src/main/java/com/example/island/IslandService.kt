@@ -208,6 +208,7 @@ class IslandService : AccessibilityService(),
             "device" -> { device = "My Headphones"; showBanner("device") }
             "unlock" -> showUnlock()
             "timer" -> startTimer(60_000L)
+            "timerset" -> openCard("timerset", 15000)
             "torch" -> toggleTorch()
             "note" -> {
                 alert = Note("test", "Dynamic Island", "Hello!",
@@ -227,7 +228,6 @@ class IslandService : AccessibilityService(),
         val recent = playing || SystemClock.elapsedRealtime() - pausedAt < 60_000
         if (song() != null && recent && on("f_music")) list.add("music")
         if (liveNote != null && on("f_live")) list.add("live")
-        if ((charging || low) && on("f_charge")) list.add("battery")
         list.removeAll(hidden)
         val first = focus
         if (first != null && list.remove(first)) list.add(0, first)
@@ -244,14 +244,15 @@ class IslandService : AccessibilityService(),
     }
 
     private fun baseSize(): Pair<Int, Int> {
-        if (!drop) return Pair(
-            dp(prefs.getInt("width", 120).coerceAtLeast(60)),
-            dp(prefs.getInt("height", 34).coerceAtLeast(20)))
+        val w = dp(prefs.getInt("width", 120).coerceAtLeast(60))
+        val h = dp(prefs.getInt("height", 34).coerceAtLeast(20))
+        if (!drop) return Pair(w, h)
+        // Same size as the island, but always large enough to cover the camera
         val cam = camRect()
-        val w = dp(150 + (prefs.getInt("dropW", 20) - 20) * 3)
-            .coerceAtLeast((cam?.width() ?: 0) + dp(24))
-        val h = (cam?.bottom ?: dp(30)) + dp(prefs.getInt("dropH", 20) - 20)
-        return Pair(w, h.coerceAtLeast(dp(20)))
+        val wide = maxOf(w, (cam?.width() ?: 0) + dp(24)) +
+            dp(prefs.getInt("dropW", 20) - 20)
+        val tall = maxOf(h, (cam?.bottom ?: 0) + dp(4)) + dp(prefs.getInt("dropH", 20) - 20)
+        return Pair(wide, tall)
     }
 
     // Space kept clear for the camera in notch mode
@@ -277,15 +278,17 @@ class IslandService : AccessibilityService(),
         }
         val news = banner
         if (news != null) {
-            val h = if (drop) bh + dp(36) else maxOf(bh, dp(40))
+            // Only long messages need a second row under the camera
+            val tall = drop && (news == "note" || news == "device")
+            val h = if (tall) bh + dp(36) else maxOf(bh, dp(40))
             return Scene(Stage.BANNER, news, wide, h, null)
         }
         val list = activities()
         val first = list.firstOrNull() ?: if (locked) "lock" else null
         if (first != null) {
-            val extra = if (drop) bw + dp(130) else maxOf(bw, dp(
+            val extra = maxOf(bw, dp(
                 if (first == "music" || first == "timer" || first == "call") 196 else 164))
-            val second = if (drop) null else list.getOrNull(1)
+            val second = list.getOrNull(1)
             return Scene(Stage.COMPACT, first, minOf(extra, screenW - dp(20)), bh, second)
         }
         return Scene(Stage.IDLE, "", bw, bh, null)
@@ -381,7 +384,11 @@ class IslandService : AccessibilityService(),
         banner = kind
         handler.removeCallbacks(closeBanner)
         handler.postDelayed(closeBanner,
-            if (kind == "volume") 1500L else prefs.getInt("seconds", 4) * 1000L)
+            when (kind) {
+                "volume" -> 1500L
+                "battery" -> 5000L
+                else -> prefs.getInt("seconds", 4) * 1000L
+            })
         update()
     }
 
@@ -463,8 +470,10 @@ class IslandService : AccessibilityService(),
     }
 
     fun swipeDown() {
-        if (scene.stage == Stage.IDLE && on("f_timer")) openCard("timerset", 10000)
-        else if (scene.stage == Stage.COMPACT && scene.kind != "lock") openCard(scene.kind)
+        val small = scene.stage == Stage.IDLE || scene.stage == Stage.COMPACT
+        if (!small || scene.kind == "lock") return
+        if (scene.kind == "timer") openCard("timer")
+        else if (on("f_timer")) openCard("timerset", 15000)
     }
 
     fun swipeUp() {
@@ -519,7 +528,6 @@ class IslandService : AccessibilityService(),
             percent = level * 100 / scale
             full = plugged &&
                 (status == BatteryManager.BATTERY_STATUS_FULL || percent >= 100)
-            if (charging != wasCharging) hidden.remove("battery")
             val news = (charging && !wasCharging) || (low && !wasLow) || (full && !wasFull)
             if (news && on("f_charge")) showBanner("battery")
             else {
