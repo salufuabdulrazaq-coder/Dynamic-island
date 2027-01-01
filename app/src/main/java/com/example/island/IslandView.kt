@@ -235,6 +235,7 @@ class IslandView(private val s: IslandService) : View(s) {
         val left = (width - w) / 2
         val box = RectF(left, 0f, left + w, h)
         alphaNow = s.prefs.getInt("opacity", 100) / 100f
+        shadow(c, box)
         drawShape(c, box, scene)
         alphaNow = s.fade
         c.save()
@@ -249,6 +250,21 @@ class IslandView(private val s: IslandService) : View(s) {
         c.restore()
         scene.second?.let { bubbleSide(c, box, it) }
         if (again > 0) postInvalidateDelayed(again)
+    }
+
+    // Soft shadow: darkest under the island, fading towards its outer edge
+    private fun shadow(c: Canvas, box: RectF) {
+        if (!s.on("shadow") || box.width() <= 0) return
+        val size = d(s.prefs.getInt("shadowSize", 14).toFloat())
+        val dark = s.prefs.getInt("shadowDark", 14)
+        val corner = minOf(box.height() / 2, d(42f))
+        val layers = 12
+        for (i in layers downTo 1) {
+            val spread = size * i / layers
+            val area = RectF(box.left - spread * .7f, box.top + if (s.drop) 0f else d(3f),
+                box.right + spread * .7f, box.bottom + spread)
+            round(c, area, corner + spread * .7f, Color.argb(dark, 0, 0, 0))
+        }
     }
 
     private fun drawShape(c: Canvas, box: RectF, scene: Scene) {
@@ -283,6 +299,7 @@ class IslandView(private val s: IslandService) : View(s) {
         val size = box.height()
         val x = box.right + d(8f) + size / 2
         val y = size / 2
+        shadow(c, RectF(x - size / 2, 0f, x + size / 2, size))
         c.drawCircle(x, y, size / 2, paint(Color.BLACK))
         alphaNow = s.fade
         val r = size * .3f
