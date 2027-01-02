@@ -1,5 +1,6 @@
 package com.example.island
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
 import android.media.AudioManager
@@ -18,11 +19,31 @@ class StatusBarView(private val s: IslandService) : View(s) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
 
+    private var shown = 1f
+    private var wanted = 1f
+    private var fader: ValueAnimator? = null
+
+    // Icons fade away while the island is expanded and come back afterwards
+    fun show(visible: Boolean) {
+        val target = if (visible) 1f else 0f
+        if (target == wanted) return
+        wanted = target
+        fader?.cancel()
+        fader = ValueAnimator.ofFloat(shown, target).apply {
+            duration = 260L
+            addUpdateListener {
+                shown = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
     private fun d(v: Float) = v * resources.displayMetrics.density
 
     private fun paint(color: Int, alpha: Int = 255): Paint {
         p.color = color
-        p.alpha = alpha
+        p.alpha = (alpha * shown).toInt()
         p.style = Paint.Style.FILL
         p.typeface = Typeface.DEFAULT_BOLD
         return p
@@ -31,13 +52,13 @@ class StatusBarView(private val s: IslandService) : View(s) {
     override fun onDraw(c: Canvas) {
         val dark = s.prefs.getBoolean("sbDark", false)
         val ink = if (dark) Color.BLACK else Color.WHITE
-        if (s.prefs.getBoolean("sbSolid", false)) {
+        // Stay solid while the phone's own icons are still there, to avoid doubles
+        if (s.prefs.getBoolean("sbSolid", false) ||
+            !s.prefs.getBoolean("iconsHidden", false)) {
             c.drawColor(if (dark) Color.WHITE else Color.BLACK)
         }
         postInvalidateDelayed(2000)
-        // Large cards and banners take the whole top, just like on iPhone
-        val stage = s.scene.stage
-        if (stage == Stage.CARD || stage == Stage.BANNER) return
+        if (shown <= 0f) return
 
         val y = height / 2f
         val side = d(s.prefs.getInt("sbPad", 22).toFloat())
@@ -51,10 +72,14 @@ class StatusBarView(private val s: IslandService) : View(s) {
             val format = if (DateFormat.is24HourFormat(s)) "HH:mm" else "h:mm"
             DateFormat.format(format, System.currentTimeMillis()).toString()
         }
-        val text = paint(ink)
-        text.textSize = d(15f)
-        text.textAlign = Paint.Align.LEFT
-        c.drawText(clock, side, y + d(5.5f), text)
+        if (s.locked) {
+            val text = paint(ink)
+            text.textSize = d(14f)
+            text.textAlign = Paint.Align.LEFT
+            c.drawText(clock, side, y + d(5f), text)
+        } else {
+            drawDigits(c, p, clock, side, y, d(12f), ink, (255 * shown).toInt())
+        }
 
         var right = width - side
         right = battery(c, right, y, ink) - d(6f)
@@ -67,10 +92,7 @@ class StatusBarView(private val s: IslandService) : View(s) {
         if (right - d(20f) < islandRight) return
 
         if (airplane) {
-            val q = paint(ink)
-            q.textSize = d(15f)
-            q.textAlign = Paint.Align.RIGHT
-            c.drawText("✈", right, y + d(5.5f), q)
+            icon(c, "airplane", right - d(8f), y, d(16f), ink)
             right -= d(20f)
         } else {
             val level = signalLevel(carrier)
@@ -78,12 +100,16 @@ class StatusBarView(private val s: IslandService) : View(s) {
         }
         if (right - d(16f) < islandRight) return
         if (s.ringer != AudioManager.RINGER_MODE_NORMAL) {
-            val q = paint(ink)
-            q.textSize = d(11f)
-            q.textAlign = Paint.Align.RIGHT
-            val word = if (s.ringer == AudioManager.RINGER_MODE_SILENT) "🔕" else "📳"
-            c.drawText(word, right, y + d(4f), q)
+            val kind =
+                if (s.ringer == AudioManager.RINGER_MODE_SILENT) "bellOff" else "vibrate"
+            icon(c, kind, right - d(7f), y, d(15f), ink)
         }
+    }
+
+    private fun icon(c: Canvas, kind: String, x: Float, y: Float, size: Float, ink: Int) {
+        val faded = Color.argb((255 * shown).toInt(), Color.red(ink), Color.green(ink),
+            Color.blue(ink))
+        drawIcon(c, p, path, kind, x, y, size, faded)
     }
 
     // Solid rounded battery: filled part on a faded body, no outline
@@ -110,11 +136,14 @@ class StatusBarView(private val s: IslandService) : View(s) {
         if (s.prefs.getBoolean("sbPct", true)) {
             val onColor = if (color == Color.WHITE || color == Color.rgb(255, 204, 0) ||
                 color == Color.rgb(48, 209, 88)) Color.BLACK else Color.WHITE
-            val q = paint(onColor)
-            q.textSize = d(10f)
-            q.textAlign = Paint.Align.CENTER
-            val bolt = if (s.charging) "⚡" else ""
-            c.drawText("${s.percent}$bolt", body.centerX(), y + d(3.5f), q)
+            val number = "${s.percent}"
+            val tall = d(8f)
+            val bolt = if (s.charging) d(8f) else 0f
+            val from = body.centerX() - (digitsWidth(number, tall) + bolt) / 2
+            drawDigits(c, p, number, from, y, tall, onColor, (255 * shown).toInt())
+            if (s.charging) {
+                icon(c, "bolt", from + digitsWidth(number, tall) + d(5f), y, d(10f), onColor)
+            }
         }
         return body.left
     }
