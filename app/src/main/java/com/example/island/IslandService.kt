@@ -8,6 +8,7 @@ import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.content.*
 import android.content.res.Configuration
 import android.graphics.*
@@ -18,12 +19,16 @@ import android.media.*
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.*
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
 import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.view.animation.OvershootInterpolator
+import android.widget.Toast
 
 enum class Stage { IDLE, COMPACT, BANNER, CARD, UNLOCK }
 
@@ -32,13 +37,15 @@ data class Scene(val stage: Stage, val kind: String, val w: Int, val h: Int, val
 class Note(
     val key: String, val app: String, val title: String, val text: String,
     val icon: Drawable?, val open: PendingIntent?,
-    val actions: List<Notification.Action>, val progress: Float, val since: Long
+    val actions: List<Notification.Action>, val progress: Float, val since: Long,
+    val badge: Drawable? = null
 )
 
 class IslandService : AccessibilityService(),
     SharedPreferences.OnSharedPreferenceChangeListener {
 
     companion object {
+        const val DEFAULT_EMOJIS = "👍 ❤️ 😂 😮 😢 🙏"
         var instance: IslandService? = null
     }
 
@@ -48,11 +55,16 @@ class IslandService : AccessibilityService(),
     private lateinit var audio: AudioManager
     private lateinit var sessions: MediaSessionManager
     private lateinit var view: IslandView
+    private lateinit var panel: Panel
+    private var lastTap = 0L
+    private var repliedKey = ""
+    private var repliedAt = 0L
     private lateinit var params: WindowManager.LayoutParams
     val handler = Handler(Looper.getMainLooper())
 
     var scene = Scene(Stage.IDLE, "", 0, 0, null)
     private var statusBar: StatusBarView? = null
+    private var shadow: ShadowView? = null
     var shapeW = 0f
     var shapeH = 0f
     var fade = 1f
@@ -90,6 +102,12 @@ class IslandService : AccessibilityService(),
     var locked = false
     private var unlocking = false
     var unlockStart = 0L
+
+    var netName = ""
+    var netOnline = true
+    private var netKnown = false
+    private var netKind = ""
+    private lateinit var network: ConnectivityManager
 
     var card: String? = null
     private var banner: String? = null
@@ -129,7 +147,9 @@ class IslandService : AccessibilityService(),
             }
         }
         ringer = audio.ringerMode
+        network = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         view = IslandView(this)
+        panel = Panel(this)
         params = WindowManager.LayoutParams(
             1, 1,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -147,6 +167,9 @@ class IslandService : AccessibilityService(),
         wm.addView(view, params)
         ready = true
         restoreTimer()
+        netKind = currentNetwork()
+        runCatching { network.registerDefaultNetworkCallback(networkCallback, handler) }
+        handler.postDelayed({ netKnown = true }, 2000)
         listen(battery, Intent.ACTION_BATTERY_CHANGED)
         listen(system, Intent.ACTION_SCREEN_ON, Intent.ACTION_SCREEN_OFF,
             Intent.ACTION_USER_PRESENT, AudioManager.RINGER_MODE_CHANGED_ACTION,
@@ -168,6 +191,7 @@ class IslandService : AccessibilityService(),
 
     override fun onDestroy() {
         if (ready) {
+            panel.close()
             ready = false
             instance = null
             handler.removeCallbacksAndMessages(null)
@@ -178,10 +202,13 @@ class IslandService : AccessibilityService(),
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             unregisterReceiver(battery)
             unregisterReceiver(system)
+            runCatching { network.unregisterNetworkCallback(networkCallback) }
             camera.unregisterTorchCallback(torchCallback)
             audio.unregisterAudioDeviceCallback(deviceCallback)
             statusBar?.let { wm.removeView(it) }
             statusBar = null
+            shadow?.let { wm.removeView(it) }
+            shadow = null
             wm.removeView(view)
         }
         super.onDestroy()
@@ -213,9 +240,16 @@ class IslandService : AccessibilityService(),
             "timer" -> startTimer(60_000L)
             "timerset" -> openCard("timerset", 15000)
             "torch" -> toggleTorch()
+            "ai" -> panel.assistant()
+            "net" -> {
+                netName = "Mobile data"
+                netOnline = false
+                openCard("net", 5000)
+            }
             "note" -> {
                 alert = Note("test", "Dynamic Island", "Hello!",
-                    "This is a test alert.", null, null, emptyList(), -1f, 0L)
+                    "This is a test alert. Tap to open it, swipe sideways to remove it.",
+                    null, null, emptyList(), -1f, 0L)
                 showBanner("note")
             }
         }
@@ -273,8 +307,9 @@ class IslandService : AccessibilityService(),
                 "music" -> 184
                 "torch" -> 270
                 "timerset" -> 164
-                "call" -> 140
-                "battery", "note", "live" -> 112
+                "call", "net" -> 140
+                "note" -> if (locked) 112 else 214
+                "battery", "live" -> 112
                 else -> 84
             }
             return Scene(Stage.CARD, open, w, dp(h) + topInset(), null)
@@ -282,8 +317,11 @@ class IslandService : AccessibilityService(),
         val news = banner
         if (news != null) {
             // Only long messages need a second row under the camera
-            val tall = drop && (news == "note" || news == "device")
-            val h = if (tall) bh + dp(36) else maxOf(bh, dp(40))
+            val h = when {
+                news == "note" -> if (drop) bh + dp(56) else maxOf(bh, dp(64))
+                news == "device" && drop -> bh + dp(36)
+                else -> maxOf(bh, dp(40))
+            }
             return Scene(Stage.BANNER, news, wide, h, null)
         }
         val list = activities()
@@ -304,10 +342,11 @@ class IslandService : AccessibilityService(),
     }
 
     private val applyUpdate: Runnable = Runnable {
-        syncStatusBar()
+        syncLayers()
         val next = decide()
         val old = scene
         scene = next
+        statusBar?.show(next.stage != Stage.CARD && next.stage != Stage.BANNER)
         statusBar?.invalidate()
         if (shapeW == 0f) {
             shapeW = next.w.toFloat()
@@ -322,22 +361,48 @@ class IslandService : AccessibilityService(),
         }
     }
 
-    // The replacement status bar sits underneath the island and ignores touches
-    private fun syncStatusBar() {
-        val wanted = prefs.getBoolean("sbOn", false) &&
+    // Bottom to top: status bar, shadow, island. The first two ignore touches.
+    private fun syncLayers() {
+        val portrait =
             resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
-        val current = statusBar
-        if (!wanted) {
-            if (current != null) {
-                wm.removeView(current)
-                statusBar = null
-            }
-            return
+        val wantBar = prefs.getBoolean("sbOn", false) && portrait
+        val wantShadow = on("shadow")
+        var changed = false
+        val bar = statusBar
+        if (!wantBar && bar != null) {
+            wm.removeView(bar)
+            statusBar = null
         }
-        if (current != null) return
-        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-        val height = if (id > 0) resources.getDimensionPixelSize(id) else dp(32)
-        val bar = StatusBarView(this)
+        val old = shadow
+        val stale = old != null && (!wantShadow || old.tag != screenW ||
+            (wantBar && statusBar == null))
+        if (old != null && stale) {
+            wm.removeViewImmediate(old)
+            shadow = null
+        }
+        if (wantBar && statusBar == null) {
+            val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+            val height = if (id > 0) resources.getDimensionPixelSize(id) else dp(32)
+            val fresh = StatusBarView(this)
+            wm.addView(fresh, layer(height))
+            statusBar = fresh
+            changed = true
+        }
+        if (wantShadow && shadow == null) {
+            val fresh = ShadowView(this)
+            fresh.tag = screenW
+            wm.addView(fresh, layer(dp(480)))
+            shadow = fresh
+            changed = true
+        }
+        // Add the island again so it stays on top
+        if (changed) {
+            wm.removeViewImmediate(view)
+            wm.addView(view, params)
+        }
+    }
+
+    private fun layer(height: Int): WindowManager.LayoutParams {
         val layout = WindowManager.LayoutParams(
             screenW, height,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -353,11 +418,11 @@ class IslandService : AccessibilityService(),
             layout.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        wm.addView(bar, layout)
-        statusBar = bar
-        // Add the island again so it stays on top
-        wm.removeViewImmediate(view)
-        wm.addView(view, params)
+        return layout
+    }
+
+    fun syncShadow() {
+        shadow?.follow(params.x, params.y)
     }
 
     private fun morph(target: Scene, changed: Boolean) {
@@ -395,12 +460,12 @@ class IslandService : AccessibilityService(),
     private fun place(w: Int, h: Int) {
         val gone = prefs.getBoolean("hideLand", false) &&
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        view.visibility = if (gone) View.GONE else View.VISIBLE
+        view.visibility = if (gone || panel.isOpen) View.GONE else View.VISIBLE
+        shadow?.visibility = view.visibility
         val big = scene.stage == Stage.CARD
         val side = if (scene.second != null) (scene.h + dp(8)) * 2 else 0
-        val room = if (on("shadow")) dp(prefs.getInt("shadowSize", 14)) else 0
-        val winW = if (big) screenW else w + side + dp(24) + room * 2
-        val winH = h + dp(14) + room
+        val winW = if (big) screenW else w + side + dp(24)
+        val winH = h + dp(14)
         val cam = camRect()
         val x = if (drop) {
             if (big) 0 else (cam?.centerX()?.minus(screenW / 2) ?: 0) +
@@ -437,6 +502,8 @@ class IslandService : AccessibilityService(),
     }
 
     fun openCard(kind: String, time: Long = 7000) {
+        // A call or a finished timer is more urgent than typing
+        if ((kind == "call" || kind == "done") && panel.isOpen) panel.close()
         card = kind
         banner = null
         handler.removeCallbacks(closeBanner)
@@ -479,7 +546,8 @@ class IslandService : AccessibilityService(),
             Stage.UNLOCK -> {}
             Stage.BANNER -> when (scene.kind) {
                 "battery" -> openCard("battery")
-                "note" -> openCard("note")
+                "note" -> openCard("note", 12000)
+                "net" -> openCard("net", 5000)
                 else -> view.bubble()
             }
             Stage.COMPACT ->
@@ -487,9 +555,17 @@ class IslandService : AccessibilityService(),
                 else if (prefs.getBoolean("tapOpens", false)) openApp(scene.kind)
                 else openCard(scene.kind)
             Stage.IDLE -> {
-                hidden.clear()
-                view.bubble()
-                update()
+                // Two quick taps on the resting island open the assistant
+                val now = SystemClock.uptimeMillis()
+                if (now - lastTap < 350 && on("f_ai")) {
+                    lastTap = 0
+                    panel.assistant()
+                } else {
+                    lastTap = now
+                    hidden.clear()
+                    view.bubble()
+                    update()
+                }
             }
         }
     }
@@ -503,7 +579,12 @@ class IslandService : AccessibilityService(),
         }
     }
 
-    fun swipeSide() {
+    fun swipeSide(dx: Float = 1f) {
+        if (scene.kind == "note" &&
+            (scene.stage == Stage.BANNER || scene.stage == Stage.CARD)) {
+            removeAlert(dx)
+            return
+        }
         if (scene.stage == Stage.BANNER) {
             banner = null
         } else if (scene.stage == Stage.COMPACT) {
@@ -518,6 +599,102 @@ class IslandService : AccessibilityService(),
         if (!small || scene.kind == "lock") return
         if (scene.kind == "timer") openCard("timer")
         else if (on("f_timer")) openCard("timerset", 15000)
+    }
+
+    // ---------- Notification actions ----------
+
+    // Slide the message off, then remove it from the phone's notifications too
+    private fun removeAlert(dx: Float) {
+        val note = alert ?: return
+        val away = view.width.toFloat()
+        view.animate().translationX(if (dx < 0) -away else away).alpha(0f)
+            .setDuration(180).start()
+        handler.postDelayed({
+            view.animate().cancel()
+            view.translationX = 0f
+            view.alpha = 1f
+            MusicListener.live?.let { runCatching { it.cancelNotification(note.key) } }
+            if (alert === note) {
+                alert = null
+                if (card == "note") card = null
+                if (banner == "note") banner = null
+            }
+            update()
+        }, 190)
+    }
+
+    private fun replyAction(note: Note) = note.actions.firstOrNull { action ->
+        action.remoteInputs?.any { it.allowFreeFormInput } == true
+    }
+
+    fun canReply(note: Note) = replyAction(note) != null
+
+    fun reply(note: Note, words: String): Boolean {
+        val action = replyAction(note) ?: return false
+        val inputs = action.remoteInputs ?: return false
+        val data = Bundle()
+        inputs.forEach {
+            if (it.allowFreeFormInput) data.putCharSequence(it.resultKey, words)
+        }
+        val intent = Intent()
+        RemoteInput.addResultsToIntent(inputs, intent, data)
+        // The app updates its notification after a reply; do not pop it up again
+        repliedKey = note.key
+        repliedAt = SystemClock.elapsedRealtime()
+        return runCatching { action.actionIntent.send(this, 0, intent) }.isSuccess
+    }
+
+    fun quickReply(note: Note, emoji: String) {
+        val sent = reply(note, emoji)
+        Toast.makeText(this, if (sent) "Sent $emoji" else "Could not send it",
+            Toast.LENGTH_SHORT).show()
+        if (sent) collapse()
+    }
+
+    fun typeReply(note: Note) {
+        collapse()
+        panel.reply(note)
+    }
+
+    fun emojis(): List<String> {
+        val saved = prefs.getString("emojis", "").orEmpty().trim()
+        val text = saved.ifEmpty { DEFAULT_EMOJIS }
+        return text.split(Regex("\\s+")).take(6)
+    }
+
+    fun setVolume(percent: Int) {
+        val top = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC,
+            top * percent.coerceIn(0, 100) / 100, 0)
+    }
+
+    // Everything in the shade now, for the assistant when you ask about it
+    fun currentNotes(): List<Note> {
+        val service = MusicListener.live ?: return emptyList()
+        return runCatching {
+            service.activeNotifications
+                .filter {
+                    it.packageName != packageName &&
+                        it.notification.flags and Notification.FLAG_GROUP_SUMMARY == 0
+                }
+                .sortedByDescending { it.postTime }
+                .map { readNote(it) }
+                .filter { it.title.isNotEmpty() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun panelChanged() {
+        if (!ready) return
+        if (panel.isOpen) {
+            card = null
+            banner = null
+            view.visibility = View.GONE
+            shadow?.visibility = View.GONE
+        } else {
+            view.visibility = View.VISIBLE
+            shadow?.visibility = View.VISIBLE
+        }
+        update()
     }
 
     fun swipeUp() {
@@ -587,6 +764,7 @@ class IslandService : AccessibilityService(),
             when (intent.action) {
                 Intent.ACTION_SCREEN_ON -> { locked = keyguard.isKeyguardLocked; update() }
                 Intent.ACTION_SCREEN_OFF -> {
+                    panel.close()
                     handler.removeCallbacks(closeUnlock)
                     unlocking = false
                     locked = false
@@ -633,6 +811,52 @@ class IslandService : AccessibilityService(),
             }
             started = true
         }
+    }
+
+    // ---------- Network ----------
+
+    private fun currentNetwork(): String {
+        val info = network.getNetworkCapabilities(network.activeNetwork) ?: return ""
+        return when {
+            info.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            info.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile data"
+            else -> netKind
+        }
+    }
+
+    // Wait a moment so that switching between Wi-Fi and data is not reported as offline
+    private val checkNetwork = Runnable {
+        val now = runCatching { currentNetwork() }.getOrDefault(netKind)
+        if (now != netKind) {
+            netKind = now
+            netOnline = now.isNotEmpty()
+            netName = if (netOnline) now else "Internet"
+            if (netKnown && on("f_net")) {
+                if (netOnline) {
+                    if (card == "net") card = null
+                    showBanner("net")
+                } else if (card == null && !unlocking) openCard("net", 5000)
+            } else update()
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = recheck()
+        override fun onLost(network: Network) = recheck()
+        override fun onCapabilitiesChanged(
+            network: Network, networkCapabilities: NetworkCapabilities
+        ) = recheck()
+    }
+
+    private fun recheck() {
+        handler.removeCallbacks(checkNetwork)
+        handler.postDelayed(checkNetwork, 1500)
+    }
+
+    fun networkSettings() {
+        startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        collapse()
     }
 
     // ---------- Flashlight ----------
@@ -824,26 +1048,36 @@ class IslandService : AccessibilityService(),
 
     // ---------- Calls, alerts, live progress ----------
 
+    private fun readNote(sbn: StatusBarNotification): Note {
+        val n = sbn.notification
+        val extras = n.extras
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val app = runCatching {
+            packageManager.getApplicationLabel(
+                packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
+        }.getOrDefault("App")
+        val appIcon = runCatching {
+            packageManager.getApplicationIcon(sbn.packageName)
+        }.getOrNull()
+        val large = runCatching { n.getLargeIcon()?.loadDrawable(this) }.getOrNull()
+        val icon = large ?: appIcon
+        val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        val progress = if (max > 0)
+            extras.getInt(Notification.EXTRA_PROGRESS, 0).toFloat() / max else -1f
+        return Note(sbn.key, app, title, text, icon, n.contentIntent,
+            n.actions?.toList() ?: emptyList(), progress, n.`when`,
+            if (large != null) appIcon else null)
+    }
+
     fun onNote(sbn: StatusBarNotification, fresh: Boolean) {
         handler.post {
             val n = sbn.notification
             if (sbn.packageName == packageName) return@post
             if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return@post
-            val extras = n.extras
-            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
-            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
-            val app = runCatching {
-                packageManager.getApplicationLabel(
-                    packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
-            }.getOrDefault("App")
-            val icon = runCatching {
-                (n.getLargeIcon() ?: n.smallIcon)?.loadDrawable(this)
-            }.getOrNull()
-            val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
-            val progress = if (max > 0)
-                extras.getInt(Notification.EXTRA_PROGRESS, 0).toFloat() / max else -1f
-            val note = Note(sbn.key, app, title, text, icon, n.contentIntent,
-                n.actions?.toList() ?: emptyList(), progress, n.`when`)
+            val note = readNote(sbn)
+            val title = note.title
+            val max = n.extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
             val ongoing = n.flags and Notification.FLAG_ONGOING_EVENT != 0
             when {
                 n.category == Notification.CATEGORY_CALL -> {
@@ -858,6 +1092,8 @@ class IslandService : AccessibilityService(),
                     update()
                 }
                 !ongoing && fresh && on("f_notif") && title.isNotEmpty() &&
+                    !(note.key == repliedKey &&
+                        SystemClock.elapsedRealtime() - repliedAt < 5000) &&
                     (n.flags and Notification.FLAG_ONLY_ALERT_ONCE == 0 ||
                         alert?.key != note.key) -> {
                     alert = note

@@ -64,11 +64,16 @@ class IslandView(private val s: IslandService) : View(s) {
     private fun round(c: Canvas, box: RectF, r: Float, color: Int) =
         c.drawRoundRect(box, r, r, paint(color))
 
+    private fun icon(c: Canvas, kind: String, x: Float, y: Float, size: Float, color: Int) {
+        val faded = Color.argb((Color.alpha(color) * alphaNow).toInt(), Color.red(color),
+            Color.green(color), Color.blue(color))
+        drawIcon(c, p, path, kind, x, y, size, faded)
+    }
+
     private fun art(c: Canvas, box: RectF, image: Bitmap?, r: Float) {
         if (image == null) {
             round(c, box, r, dark)
-            text(c, "♪", box.centerX(), box.centerY() + box.height() * .18f,
-                box.height() / d(2f), grey, align = Paint.Align.CENTER)
+            icon(c, "music", box.centerX(), box.centerY(), box.height() * .55f, grey)
             return
         }
         path.reset()
@@ -235,7 +240,6 @@ class IslandView(private val s: IslandService) : View(s) {
         val left = (width - w) / 2
         val box = RectF(left, 0f, left + w, h)
         alphaNow = s.prefs.getInt("opacity", 100) / 100f
-        shadow(c, box)
         drawShape(c, box, scene)
         alphaNow = s.fade
         c.save()
@@ -250,48 +254,18 @@ class IslandView(private val s: IslandService) : View(s) {
         c.restore()
         scene.second?.let { bubbleSide(c, box, it) }
         if (again > 0) postInvalidateDelayed(again)
-    }
-
-    // Soft shadow: darkest under the island, fading towards its outer edge
-    private fun shadow(c: Canvas, box: RectF) {
-        if (!s.on("shadow") || box.width() <= 0) return
-        val size = d(s.prefs.getInt("shadowSize", 14).toFloat())
-        val dark = s.prefs.getInt("shadowDark", 14)
-        val corner = minOf(box.height() / 2, d(42f))
-        val layers = 12
-        for (i in layers downTo 1) {
-            val spread = size * i / layers
-            val area = RectF(box.left - spread * .7f, box.top + if (s.drop) 0f else d(3f),
-                box.right + spread * .7f, box.bottom + spread)
-            round(c, area, corner + spread * .7f, Color.argb(dark, 0, 0, 0))
-        }
+        s.syncShadow()
     }
 
     private fun drawShape(c: Canvas, box: RectF, scene: Scene) {
-        val black = Color.BLACK
-        if (s.drop) {
-            val flare = d(8f)
-            val small = scene.stage == Stage.IDLE || scene.stage == Stage.COMPACT
-            val r = minOf(if (small) box.height() / 2 else d(42f),
-                box.height() - flare, box.width() / 2)
-            path.reset()
-            path.moveTo(box.left - flare, 0f)
-            path.quadTo(box.left, 0f, box.left, flare)
-            path.lineTo(box.left, box.bottom - r)
-            path.quadTo(box.left, box.bottom, box.left + r, box.bottom)
-            path.lineTo(box.right - r, box.bottom)
-            path.quadTo(box.right, box.bottom, box.right, box.bottom - r)
-            path.lineTo(box.right, flare)
-            path.quadTo(box.right, 0f, box.right + flare, 0f)
-            path.close()
-            c.drawPath(path, paint(black))
-            if (s.prefs.getBoolean("glow", false)) c.drawPath(path, paint(accent, 1f))
-        } else {
-            val r = minOf(box.height() / 2, d(42f))
-            round(c, box, r, black)
-            if (s.prefs.getBoolean("glow", false)) {
-                c.drawRoundRect(box, r, r, paint(accent, 1f))
-            }
+        val small = scene.stage == Stage.IDLE || scene.stage == Stage.COMPACT
+        outline(path, box, s.drop, small, resources.displayMetrics.density)
+        c.drawPath(path, paint(Color.BLACK))
+        // Alerts always get the thin coloured edge
+        val alert = scene.stage == Stage.BANNER &&
+            (scene.kind == "note" || scene.kind == "net")
+        if (alert || s.prefs.getBoolean("glow", false)) {
+            c.drawPath(path, paint(accent, 1f))
         }
     }
 
@@ -299,7 +273,6 @@ class IslandView(private val s: IslandService) : View(s) {
         val size = box.height()
         val x = box.right + d(8f) + size / 2
         val y = size / 2
-        shadow(c, RectF(x - size / 2, 0f, x + size / 2, size))
         c.drawCircle(x, y, size / 2, paint(Color.BLACK))
         alphaNow = s.fade
         val r = size * .3f
@@ -356,8 +329,8 @@ class IslandView(private val s: IslandService) : View(s) {
                     align = right, max = box.width() * .3f)
             }
             "battery" -> {
-                text(c, if (s.charging) "⚡" else "!", l + d(6f), y + d(5f), 14f,
-                    if (s.low) red else green, true)
+                icon(c, if (s.charging) "bolt" else "alert", l + d(8f), y, d(17f),
+                    if (s.low) red else green)
                 text(c, "${s.percent}%", r - d(34f), y + d(5f), 13f,
                     if (s.low) red else green, true, right)
                 battery(c, RectF(r - d(28f), y - d(6f), r - d(4f), y + d(6f)))
@@ -422,13 +395,144 @@ class IslandView(private val s: IslandService) : View(s) {
             }
             "note" -> {
                 val n = s.alert ?: return
-                picture(c, n.icon, RectF(l - d(4f), y - d(12f), l + d(20f), y + d(12f)))
+                val size = d(42f)
+                val x = box.left + d(12f)
+                avatar(c, n, RectF(x, y - size / 2, x + size, y + size / 2))
+                val from = x + size + d(12f)
+                val room = r - from
                 // Keep message text off the lock screen
-                val line = if (s.locked) "New notification" else "${n.title}  ${n.text}"
-                text(c, line, l + d(28f), base, 13f, Color.WHITE,
-                    max = box.width() - d(70f))
+                // Only the topic and app name; tap to read the message
+                text(c, if (s.locked) "New notification" else n.title, from, y - d(3f),
+                    14.5f, Color.WHITE, true, max = room - d(40f))
+                text(c, n.app, from, y + d(15f), 13f, Color.rgb(199, 199, 204), max = room)
+                text(c, "now", r, y - d(3f), 11f, grey, align = right)
+            }
+            "net" -> {
+                icon(c, "network", l + d(8f), y, d(20f),
+                    if (s.netOnline) green else orange)
+                text(c, s.netName, l + d(28f), base, 14f, Color.WHITE, true,
+                    max = box.width() * .5f)
+                text(c, if (s.netOnline) "Connected" else "Off", r, base, 13f,
+                    if (s.netOnline) green else orange, true, right)
             }
         }
+    }
+
+    // Round sender picture with the app's own icon in the corner
+    private fun avatar(c: Canvas, n: Note, box: RectF) {
+        val r = box.width() / 2
+        c.drawOval(box, paint(dark))
+        path.reset()
+        path.addRoundRect(box, r, r, Path.Direction.CW)
+        c.save()
+        c.clipPath(path)
+        picture(c, n.icon, box)
+        c.restore()
+        val badge = n.badge ?: return
+        val size = box.width() * .42f
+        val corner = RectF(box.right - size * .8f, box.bottom - size * .8f,
+            box.right + size * .2f, box.bottom + size * .2f)
+        picture(c, badge, corner)
+    }
+
+    // Splits a message into a few lines that fit
+    private fun lines(value: String, size: Float, room: Float, most: Int): List<String> {
+        val q = paint(Color.WHITE)
+        q.textSize = d(size)
+        var rest = value.replace('\n', ' ').trim()
+        val out = mutableListOf<String>()
+        while (rest.isNotEmpty() && out.size < most) {
+            var count = q.breakText(rest, true, room, null).coerceAtLeast(1)
+            if (count < rest.length) {
+                val space = rest.lastIndexOf(' ', count)
+                if (space > 0) count = space
+            }
+            var line = rest.substring(0, count)
+            rest = rest.substring(count).trim()
+            if (out.size == most - 1 && rest.isNotEmpty()) line = line.dropLast(1) + "…"
+            out.add(line)
+        }
+        return out
+    }
+
+    // The opened notification: full message, quick emoji, reply and the app's buttons
+    private fun noteCard(c: Canvas, box: RectF, top: Float) {
+        val n = s.alert ?: return
+        val l = box.left + d(18f)
+        val r = box.right - d(18f)
+        val from = l + d(54f)
+        avatar(c, n, RectF(l, top + d(16f), l + d(42f), top + d(58f)))
+        text(c, if (s.locked) "Notification" else n.title, from, top + d(34f), 15f,
+            Color.WHITE, true, max = r - from)
+        text(c, n.app, from, top + d(53f), 12f, grey, max = r - from)
+        // Tapping the top part opens the app
+        zones.add(Zone(RectF(box.left, top, box.right, top + d(64f)), false) { _, _ ->
+            s.send(n.open)
+            s.collapse()
+        })
+        if (s.locked) {
+            text(c, "Unlock to view", l, top + d(90f), 13f, grey)
+            return
+        }
+        lines(n.text, 13.5f, r - l, 3).forEachIndexed { i, line ->
+            text(c, line, l, top + d(80f) + d(18f) * i, 13.5f, Color.rgb(229, 229, 234))
+        }
+        val replies = s.canReply(n)
+        if (replies) {
+            val emojis = s.emojis()
+            val each = (r - l) / emojis.size
+            emojis.forEachIndexed { i, emoji ->
+                val x = l + each * i + each / 2
+                c.drawCircle(x, top + d(142f), d(17f), paint(dark))
+                text(c, emoji, x, top + d(149f), 18f, Color.WHITE, align = Paint.Align.CENTER)
+                zones.add(Zone(RectF(x - each / 2, top + d(123f), x + each / 2,
+                    top + d(161f)), false) { _, _ -> s.quickReply(n, emoji) })
+            }
+        }
+        val names = mutableListOf<Pair<String, () -> Unit>>()
+        if (replies) names.add("Reply" to { s.typeReply(n) })
+        n.actions.filter { it.remoteInputs.isNullOrEmpty() }.take(if (replies) 2 else 3)
+            .forEach { action ->
+                names.add((action.title?.toString() ?: "") to {
+                    s.send(action.actionIntent)
+                    s.collapse()
+                })
+            }
+        if (names.isEmpty()) names.add("Open" to { s.send(n.open); s.collapse() })
+        val y = if (replies) top + d(166f) else top + d(146f)
+        val each = (r - l) / names.size
+        names.forEachIndexed { i, item ->
+            val pill = RectF(l + each * i + d(3f), y, l + each * (i + 1) - d(3f), y + d(36f))
+            val main = item.first == "Reply"
+            round(c, pill, d(18f), if (main) Color.rgb(0, 122, 255) else dark)
+            text(c, item.first, pill.centerX(), pill.centerY() + d(5f), 13f, Color.WHITE,
+                true, Paint.Align.CENTER, pill.width() - d(10f))
+            zones.add(Zone(pill, false) { _, _ -> item.second() })
+        }
+    }
+
+    // Live network warning with two buttons
+    private fun netCard(c: Canvas, box: RectF, top: Float) {
+        val l = box.left + d(18f)
+        val r = box.right - d(18f)
+        icon(c, "network", l + d(14f), top + d(38f), d(30f),
+            if (s.netOnline) green else orange)
+        text(c, if (s.netOnline) "${s.netName} Connected" else "No Internet Connection",
+            l + d(40f), top + d(32f), 15f, Color.WHITE, true, max = r - l - d(40f))
+        text(c, if (s.netOnline) "You are back online."
+            else "Turn on mobile data or Wi-Fi.", l + d(40f), top + d(52f), 13f, grey,
+            max = r - l - d(40f))
+        val mid = box.centerX()
+        val ok = RectF(l, top + d(70f), mid - d(5f), top + d(110f))
+        round(c, ok, d(20f), dark)
+        text(c, "OK", ok.centerX(), ok.centerY() + d(5f), 14f, Color.WHITE, true,
+            Paint.Align.CENTER)
+        zones.add(Zone(ok, false) { _, _ -> s.collapse() })
+        val set = RectF(mid + d(5f), top + d(70f), r, top + d(110f))
+        round(c, set, d(20f), Color.rgb(12, 40, 74))
+        text(c, "Settings", set.centerX(), set.centerY() + d(5f), 14f,
+            Color.rgb(74, 160, 255), true, Paint.Align.CENTER)
+        zones.add(Zone(set, false) { _, _ -> s.networkSettings() })
     }
 
     private fun card(c: Canvas, box: RectF, kind: String) {
@@ -466,8 +570,10 @@ class IslandView(private val s: IslandService) : View(s) {
                 battery(c, RectF(r - d(54f), y - d(13f), r - d(4f), y + d(13f)))
             }
             "call" -> callCard(c, box, top)
-            "note", "live" -> {
-                val n = (if (kind == "note") s.alert else s.liveNote) ?: return
+            "net" -> netCard(c, box, top)
+            "note" -> noteCard(c, box, top)
+            "live" -> {
+                val n = s.liveNote ?: return
                 picture(c, n.icon, RectF(l, top + d(28f), l + d(44f), top + d(72f)))
                 val x = l + d(56f)
                 val room = r - x
@@ -490,6 +596,7 @@ class IslandView(private val s: IslandService) : View(s) {
     private fun musicCard(c: Canvas, box: RectF, top: Float) {
         val l = box.left + d(20f)
         val r = box.right - d(20f)
+        if (s.on("f_glowwave")) glow(c, box)
         art(c, RectF(l, top + d(20f), l + d(56f), top + d(76f)), s.cover(), d(12f))
         val room = r - l - d(104f)
         text(c, s.song() ?: "Not playing", l + d(68f), top + d(44f), 16f, Color.WHITE,
@@ -529,6 +636,34 @@ class IslandView(private val s: IslandService) : View(s) {
         }
         button(c, r - d(12f), cy, d(20f), clear, "out") { s.soundSettings() }
         again = if (s.playing) 70 else 500
+    }
+
+    // Soft moving light along the bottom of the player, coloured from the album art
+    private fun glow(c: Canvas, box: RectF) {
+        val tint = runCatching {
+            s.cover()?.let { it.getPixel(it.width / 2, it.height / 2) }
+        }.getOrNull() ?: accent
+        val time = if (s.playing) SystemClock.uptimeMillis() / 600.0 else 0.0
+        c.save()
+        path.reset()
+        outline(path, box, s.drop, false, resources.displayMetrics.density)
+        c.clipPath(path)
+        for (layer in 0..1) {
+            val base = box.bottom - box.height() * (.4f - layer * .14f)
+            path.reset()
+            path.moveTo(box.left, box.bottom)
+            path.lineTo(box.left, base)
+            for (i in 1..12) {
+                val x = box.left + box.width() * i / 12
+                val y = base + Math.sin(time + i * .8 + layer * 2).toFloat() * d(7f)
+                path.lineTo(x, y)
+            }
+            path.lineTo(box.right, box.bottom)
+            path.close()
+            c.drawPath(path, paint(Color.argb(60 + layer * 30, Color.red(tint),
+                Color.green(tint), Color.blue(tint))))
+        }
+        c.restore()
     }
 
     private fun torchCard(c: Canvas, box: RectF, top: Float) {
@@ -587,7 +722,7 @@ class IslandView(private val s: IslandService) : View(s) {
             }
         }
         c.drawLine(mid, y - d(13f), mid, y + d(13f), paint(Color.WHITE, 2.5f))
-        text(c, "▲", mid, y + d(26f), 10f, Color.WHITE, align = Paint.Align.CENTER)
+        icon(c, "up", mid, y + d(22f), d(12f), Color.WHITE)
         zones.add(Zone(RectF(box.left, top, box.right, y + d(30f)), true) { x, first ->
             if (first == 1f) {
                 dialX = x
@@ -733,7 +868,7 @@ class IslandView(private val s: IslandService) : View(s) {
                     dragging != null -> invalidate()
                     torch && dy > d(24f) -> {}
                     moved && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > d(30f) ->
-                        s.swipeSide()
+                        s.swipeSide(dx)
                     moved && dy > d(20f) -> s.swipeDown()
                     moved && dy < -d(20f) -> s.swipeUp()
                     else -> {
